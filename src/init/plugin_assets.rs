@@ -3,7 +3,7 @@
 //! Every file under `claude-plugin/` is compiled into the binary via
 //! `include_str!` so `claudectl init` can write a working plugin to
 //! `~/.claude/plugins/claudectl/` without the user cloning the repo.
-//! Total embed cost: ~35 KB across 18 files — well below the binary's
+//! Total embed cost: ~36 KB across 19 files — well below the binary's
 //! 1 MB target.
 //!
 //! Source of truth stays on disk at `claude-plugin/`; this module just
@@ -84,6 +84,10 @@ pub const ASSETS: &[Asset] = &[
     Asset {
         rel_path: "hooks/scripts/inbox-drain.sh",
         contents: include_str!("../../claude-plugin/hooks/scripts/inbox-drain.sh"),
+    },
+    Asset {
+        rel_path: "hooks/scripts/lease-hook.sh",
+        contents: include_str!("../../claude-plugin/hooks/scripts/lease-hook.sh"),
     },
     Asset {
         rel_path: "hooks/scripts/outcome-record.sh",

@@ -56,6 +56,9 @@ These are fire-and-forget snapshot reads. `|| true` keeps Claude Code unblockabl
 |------|---------|--------|--------------|
 | `PreToolUse` | `Bash\|Write\|Edit\|NotebookEdit` | `brain-gate.sh` | Queries the local LLM for approve/deny on potentially destructive tool calls |
 | `PostToolUse` | `Bash\|Write\|Edit\|NotebookEdit` | `outcome-record.sh` | Records the outcome so the brain learns from your corrections |
+| `PreToolUse` | `Write\|Edit\|NotebookEdit` | `lease-hook.sh pre` | Claims a fleet lease on a shared folder and warns about a holder or about upstream commits to pull first ([soft leases](reference.md#soft-leases-on-shared-folders)) |
+| `PostToolUse` | `Bash\|Write\|Edit\|NotebookEdit` | `lease-hook.sh post` | Releases a shared folder's lease after a `git push` sent its changes, or after 30 idle minutes |
+| `SessionEnd` | (all) | `lease-hook.sh end` | Releases every shared-folder lease the session still holds |
 | `SessionStart` | (all) | `session-briefing.sh` | Surfaces queued mail and recent context at session start |
 | `Stop` | (all) | `inbox-drain.sh` | Drains the agent's bus mailbox; can return `decision:"block"` with `additionalContext` to deliver mail in the same turn (Trigger A in [docs/AGENT_BUS.md](AGENT_BUS.md#6-notification--delivery-handshake)) |
 
