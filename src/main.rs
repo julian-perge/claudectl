@@ -623,6 +623,26 @@ pub(crate) struct Cli {
 }
 
 fn main() -> io::Result<()> {
+    claudectl_core::sys::ensure_home_env();
+    // The main thread of a Windows program gets a 1 MB stack, and parsing
+    // this CLI needs more than that in a debug build. A thread with the
+    // stack size Linux and macOS give the main thread avoids the overflow.
+    #[cfg(windows)]
+    {
+        std::thread::Builder::new()
+            .name("main".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(real_main)?
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    }
+    #[cfg(not(windows))]
+    {
+        real_main()
+    }
+}
+
+fn real_main() -> io::Result<()> {
     let cli = Cli::parse();
     let is_demo = cli.demo;
     let result = run_main(cli);

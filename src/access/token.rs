@@ -158,21 +158,10 @@ pub fn load_or_create_secret(access_dir: &Path) -> Result<[u8; 32], String> {
         }
     }
 
-    let secret = crypto::try_generate_psk().map_err(|e| {
-        // `try_generate_psk` reads /dev/urandom, so this is also the path a
-        // non-unix host takes. Failing closed is right — a predictable root key
-        // would let anyone mint tokens — but say why rather than surfacing a
-        // bare ENOENT for a file the operator has never heard of.
-        if cfg!(unix) {
-            format!("cannot generate an access secret without a secure RNG: {e}")
-        } else {
-            format!(
-                "capability grants need /dev/urandom for the HMAC key, which \
-                 this platform does not provide ({e}); `claudectl access` is \
-                 unix-only for now"
-            )
-        }
-    })?;
+    // Failing closed is right: a predictable root key would let anyone mint
+    // tokens.
+    let secret = crypto::try_generate_psk()
+        .map_err(|e| format!("cannot generate an access secret without a secure RNG: {e}"))?;
     write_secret(&path, &secret)?;
     Ok(secret)
 }

@@ -57,7 +57,47 @@ fn build_cmd_args(
     args
 }
 
+/// The `wt.exe` arguments that open a new tab in the current window, in
+/// `cwd`, running `claude` directly. For claudectl running on Windows itself,
+/// where no WSL shell sits in between.
+fn build_native_args(
+    cwd: &str,
+    claude: &str,
+    prompt: Option<&str>,
+    resume: Option<&str>,
+) -> Vec<String> {
+    let mut args = vec![
+        "-w".to_string(),
+        "0".to_string(),
+        "new-tab".to_string(),
+        "--title".to_string(),
+        launch_title(cwd, resume),
+        "-d".to_string(),
+        cwd.to_string(),
+        claude.to_string(),
+    ];
+    args.extend(super::build_claude_args(prompt, resume));
+    args
+}
+
 pub fn launch(cwd: &str, prompt: Option<&str>, resume: Option<&str>) -> Result<String, String> {
+    if cfg!(windows) {
+        let claude = crate::helpers::claude_bin();
+        let output = std::process::Command::new("wt.exe")
+            .args(build_native_args(
+                cwd,
+                &claude.to_string_lossy(),
+                prompt,
+                resume,
+            ))
+            .output()
+            .map_err(|e| format!("wt.exe new-tab failed: {e}"))?;
+        return if output.status.success() {
+            Ok("Windows Terminal tab".into())
+        } else {
+            Err(super::output_message(&output))
+        };
+    }
     let distro = std::env::var("WSL_DISTRO_NAME").ok();
     let output = std::process::Command::new("cmd.exe")
         .args(build_cmd_args(cwd, prompt, resume, distro.as_deref()))
@@ -110,6 +150,26 @@ mod tests {
                 "bash",
                 "-lc",
                 "cd '/work/repo' && exec claude",
+            ]
+        );
+    }
+
+    #[test]
+    fn build_native_args_runs_claude_in_the_cwd_without_a_shell() {
+        let args = build_native_args("C:/work/repo", "C:/bin/claude.exe", None, Some("s-1"));
+        assert_eq!(
+            args,
+            vec![
+                "-w",
+                "0",
+                "new-tab",
+                "--title",
+                "claude resume s-1",
+                "-d",
+                "C:/work/repo",
+                "C:/bin/claude.exe",
+                "--resume",
+                "s-1",
             ]
         );
     }

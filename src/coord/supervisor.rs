@@ -1270,6 +1270,8 @@ mod tests {
     }
 
     #[cfg(feature = "bus")]
+    // The roster's stems are Unix paths, which are not canonical on Windows.
+    #[cfg(unix)]
     #[test]
     fn auto_route_assigns_a_roleless_task_to_its_live_owner_and_says_why() {
         let conn = store::open_memory();
@@ -1287,6 +1289,8 @@ mod tests {
     }
 
     #[cfg(feature = "bus")]
+    // The roster's stems are Unix paths, which are not canonical on Windows.
+    #[cfg(unix)]
     #[test]
     fn auto_route_uses_the_paths_and_leaves_a_declared_role_alone() {
         let conn = store::open_memory();
@@ -1408,6 +1412,8 @@ mod tests {
     }
 
     #[cfg(feature = "bus")]
+    // The roster's stems are Unix paths, which are not canonical on Windows.
+    #[cfg(unix)]
     #[test]
     fn routing_applies_only_where_placement_starts_the_task_here() {
         let conn = store::open_memory();

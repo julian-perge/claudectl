@@ -71,7 +71,7 @@ pub struct GardenReport {
 /// Find the project's CLAUDE.md. We prefer the file in the current working
 /// directory (where the user invoked claudectl), then walk up.
 pub fn find_claude_md(start: &Path) -> Option<PathBuf> {
-    let mut cur = start.canonicalize().ok()?;
+    let mut cur = claudectl_core::paths::canonicalize(start).ok()?;
     loop {
         let candidate = cur.join("CLAUDE.md");
         if candidate.is_file() {

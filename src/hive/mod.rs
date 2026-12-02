@@ -1153,13 +1153,7 @@ pub fn is_cli_available(name: &str) -> bool {
     if name.contains('/') || name.contains('\\') || name.contains(';') || name.is_empty() {
         return false;
     }
-    std::process::Command::new("which")
-        .arg(name)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    claudectl_core::sys::which(name).is_some()
 }
 
 /// Current OS label for compatibility matching.
@@ -1236,7 +1230,7 @@ pub fn detect_cli_deps(body: &str) -> Vec<String> {
             let cmd_part = skip_env_assignments(segment);
             if let Some(cmd) = cmd_part.split_whitespace().next() {
                 // Strip path prefix if present
-                let base = cmd.rsplit('/').next().unwrap_or(cmd);
+                let base = cmd.rsplit(['/', '\\']).next().unwrap_or(cmd);
                 if !base.is_empty()
                     && !SHELL_BUILTINS.contains(&base)
                     && base

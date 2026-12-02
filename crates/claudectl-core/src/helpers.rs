@@ -99,7 +99,8 @@ pub fn chrono_now_iso() -> String {
     format!("{y:04}-{m:02}-{d:02}T{hours:02}:{minutes:02}:{seconds:02}Z")
 }
 
-/// Fire a desktop notification (macOS via osascript, Linux via notify-send).
+/// Fire a desktop notification (macOS via osascript, Linux via notify-send,
+/// Windows via a PowerShell tray balloon).
 /// `message` is shown verbatim as the notification body — callers pass the full
 /// text (e.g. "myproject needs input", "myproject budget at 80%").
 pub fn fire_notification(message: &str) {
@@ -115,13 +116,43 @@ pub fn fire_notification(message: &str) {
     let _ = std::process::Command::new("notify-send")
         .args(["claudectl", &safe])
         .spawn();
+    #[cfg(windows)]
+    let _ = std::process::Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            &windows_balloon_script(&safe),
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    let _ = safe;
+}
+
+/// A PowerShell script that shows `message` as a tray balloon. It needs no
+/// extra module, unlike a toast notification. The script waits a few
+/// seconds before it exits, because the balloon closes with its process.
+#[cfg(windows)]
+fn windows_balloon_script(message: &str) -> String {
+    let text = message.replace('\'', "''");
+    format!(
+        "Add-Type -AssemblyName System.Windows.Forms; \
+         $n = New-Object System.Windows.Forms.NotifyIcon; \
+         $n.Icon = [System.Drawing.SystemIcons]::Information; \
+         $n.Visible = $true; \
+         $n.ShowBalloonTip(5000, 'claudectl', '{text}', 'Info'); \
+         Start-Sleep -Seconds 6; $n.Dispose()"
+    )
 }
 
 /// Resolve the user's home directory, falling back to /tmp.
 pub fn dirs_home() -> std::path::PathBuf {
-    std::env::var_os("HOME")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
+    crate::sys::home_dir().unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
 }
 
 /// Where command-line tools are usually installed when PATH doesn't say.
@@ -134,12 +165,13 @@ fn fallback_tool_dirs(home: &std::path::Path) -> Vec<std::path::PathBuf> {
         std::path::PathBuf::from("/opt/homebrew/bin"),
         std::path::PathBuf::from("/usr/local/bin"),
         home.join(".claude/local"),
+        // npm's global folder on Windows, where `npm i -g` puts `claude.cmd`.
+        home.join("AppData/Roaming/npm"),
     ]
 }
 
 fn is_executable(path: &std::path::Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    crate::sys::is_executable(path)
 }
 
 /// Find a tool on PATH, then in the usual install directories. `None` if it
@@ -161,7 +193,11 @@ pub fn find_tool_in(
     from_path
         .into_iter()
         .chain(fallback_tool_dirs(home))
-        .map(|dir| dir.join(name))
+        .flat_map(|dir| {
+            crate::sys::executable_names(name)
+                .into_iter()
+                .map(move |n| dir.join(n))
+        })
         .find(|candidate| is_executable(candidate))
 }
 
@@ -175,27 +211,10 @@ pub fn claude_bin() -> std::path::PathBuf {
     find_tool("claude").unwrap_or_else(|| std::path::PathBuf::from("claude"))
 }
 
-/// Kill a process by PID. Tries SIGTERM first, then SIGKILL on failure.
+/// Kill a process by PID. Tries SIGTERM first, then SIGKILL on failure
+/// (`taskkill`, then `taskkill /F`, on Windows).
 pub fn kill_process(pid: u32) -> Result<(), String> {
-    let output = std::process::Command::new("kill")
-        .arg(pid.to_string())
-        .output()
-        .map_err(|e| format!("Failed to run kill: {e}"))?;
-
-    if output.status.success() {
-        return Ok(());
-    }
-
-    let output = std::process::Command::new("kill")
-        .args(["-9", &pid.to_string()])
-        .output()
-        .map_err(|e| format!("Failed to run kill -9: {e}"))?;
-
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
-    }
+    crate::sys::kill_process(pid)
 }
 
 /// Create a synthetic session for aggregate budget hook firing.
@@ -266,7 +285,7 @@ pub fn fmt_ms_at(ms: u64, now_ms: u64) -> String {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod find_tool_tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;

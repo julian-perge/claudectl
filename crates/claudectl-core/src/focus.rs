@@ -19,7 +19,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use crate::paths::{canonical_spellings, canonicalize_deep, normalize_lexically};
+use crate::paths::{canonical_spellings, canonicalize_deep, normalize_lexically, slashes};
 use crate::transcript::{
     TranscriptBlock, TranscriptEvent, TranscriptRole, edited_path, is_edit_tool, parse_line,
     read_tail,
@@ -159,10 +159,11 @@ pub fn session_focus_within(jsonl_path: &Path, root: &Path, cap: u64, max: u64) 
 }
 
 /// The root as given and as it resolves on disk, deduplicated, with no
-/// trailing slash so the prefix test below is one shape.
+/// trailing slash so the prefix test below is one shape. Both are in
+/// `paths::slashes` form, like the spellings they are compared with.
 fn root_forms(root: &Path) -> Vec<String> {
-    let mut forms = vec![trim_slash(&root.to_string_lossy())];
-    let c = trim_slash(&canonicalize_deep(root).to_string_lossy());
+    let mut forms = vec![trim_slash(&slashes(&root.to_string_lossy()))];
+    let c = trim_slash(&slashes(&canonicalize_deep(root).to_string_lossy()));
     if !forms.contains(&c) {
         forms.push(c);
     }
@@ -188,7 +189,7 @@ fn relative_to_any(file: &str, roots: &[String]) -> Option<String> {
     // case and costs no syscall. The on-disk forms are computed only when no
     // root matched.
     let normalized = normalize_lexically(Path::new(file));
-    let literal = normalized.to_string_lossy();
+    let literal = slashes(&normalized.to_string_lossy());
     if let Some(rel) = roots.iter().find_map(|root| strip_root(&literal, root)) {
         return Some(rel.to_string());
     }
@@ -325,7 +326,7 @@ mod tests {
         // through a symlink (macOS `/tmp` → `/private/tmp`).
         let tmp = std::env::temp_dir().join(format!("focus-{}", std::process::id()));
         std::fs::create_dir_all(tmp.join("src")).unwrap();
-        let canon = std::fs::canonicalize(&tmp).unwrap();
+        let canon = crate::paths::canonicalize(&tmp).unwrap();
         let file = format!("{}/src/lib.rs", canon.display());
         let f = focus(&[(file.as_str(), 2)], &tmp.to_string_lossy()).unwrap();
         assert_eq!(f.dir, "src");
@@ -341,7 +342,7 @@ mod tests {
         // equal and the test still holds.
         let tmp = std::env::temp_dir().join(format!("focus-rev-{}", std::process::id()));
         std::fs::create_dir_all(tmp.join("src")).unwrap();
-        let canon_root = std::fs::canonicalize(&tmp).unwrap();
+        let canon_root = crate::paths::canonicalize(&tmp).unwrap();
         let file = format!("{}/src/new.rs", tmp.display());
         let f = focus(&[(file.as_str(), 1)], &canon_root.to_string_lossy()).unwrap();
         assert_eq!(f.dir, "src");

@@ -134,7 +134,7 @@ pub(crate) fn share_inner(
                 .agents
                 .push(claudectl_core::agent::vocab::CLAUDE_CODE.to_string());
             if let Some(cmd) = parsed.get("command").and_then(|v| v.as_str()) {
-                let binary = cmd.rsplit('/').next().unwrap_or(cmd);
+                let binary = cmd.rsplit(['/', '\\']).next().unwrap_or(cmd);
                 if !binary.is_empty() {
                     requires.cli.push(binary.to_string());
                 }

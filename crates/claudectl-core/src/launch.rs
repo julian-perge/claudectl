@@ -39,6 +39,7 @@ pub fn prepare(
     };
     let cwd_path = Path::new(raw_cwd)
         .canonicalize()
+        .map(crate::paths::strip_verbatim)
         .map_err(|_| format!("Directory not found: {raw_cwd}"))?;
 
     if !cwd_path.is_dir() {
@@ -85,7 +86,10 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(request.cwd_path, temp.path().canonicalize().unwrap());
+        assert_eq!(
+            request.cwd_path,
+            crate::paths::canonicalize(temp.path()).unwrap()
+        );
         assert_eq!(request.prompt.as_deref(), Some("ship it"));
         assert_eq!(request.resume.as_deref(), Some("session-123"));
     }

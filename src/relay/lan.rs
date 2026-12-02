@@ -272,6 +272,15 @@ pub fn start_announcer(
 /// alone is enough for multiple binds, on macOS/BSD the pair is the portable
 /// incantation. `libc` is already a dependency and already used this way
 /// (`bus/roles.rs`, `relay/agent.rs`, `core/process.rs`), so this adds no crate.
+/// On Windows a plain bind is used. Only one process on the machine can then
+/// listen for announcements, so `relay discover` finds nothing while a
+/// `relay serve` on the same machine holds the port.
+#[cfg(windows)]
+fn bind_shared(port: u16) -> std::io::Result<UdpSocket> {
+    UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, port))
+}
+
+#[cfg(unix)]
 fn bind_shared(port: u16) -> std::io::Result<UdpSocket> {
     use std::os::fd::FromRawFd;
 
@@ -931,6 +940,8 @@ mod tests {
     /// binds the same port from another process. A plain `UdpSocket::bind`
     /// fails the second time, which is how `discover` would start reporting
     /// "No instances found" on any machine running a relay.
+    // Windows binds the discovery port without sharing; see `bind_shared`.
+    #[cfg(unix)]
     #[test]
     fn two_readers_can_hold_the_discovery_port_at_once() {
         // A high port, so a developer machine already running a relay on the

@@ -330,7 +330,12 @@ impl SubagentBreakdown {
 
 impl ClaudeSession {
     pub fn from_raw(raw: RawSession) -> Self {
-        let project_name = raw.cwd.rsplit('/').next().unwrap_or("unknown").to_string();
+        let project_name = raw
+            .cwd
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or("unknown")
+            .to_string();
 
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

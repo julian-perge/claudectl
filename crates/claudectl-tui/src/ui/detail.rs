@@ -287,7 +287,7 @@ pub fn render_detail_panel(frame: &mut Frame, area: Rect, session: &ClaudeSessio
                             .map(|s| s.display_name())
                     })
                     .collect();
-                let short = file.rsplit('/').next().unwrap_or(file);
+                let short = file.rsplit(['/', '\\']).next().unwrap_or(file);
                 lines.push(detail_line(
                     &format!("  {short}"),
                     &format!("also edited by {}", others.join(", ")),
@@ -456,7 +456,7 @@ fn detail_line(label: &str, value: &str, t: &Theme) -> Line<'static> {
 
 /// Shorten a file path to last 2 components (e.g., "src/main.rs").
 fn shorten_path(path: &str) -> String {
-    let parts: Vec<&str> = path.rsplit('/').take(2).collect();
+    let parts: Vec<&str> = path.rsplit(['/', '\\']).take(2).collect();
     match parts.len() {
         2 => format!("{}/{}", parts[1], parts[0]),
         1 => parts[0].to_string(),

@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::process::Command;
 
 use crate::session::ClaudeSession;
 
@@ -90,8 +89,7 @@ impl HookRegistry {
             crate::logger::log("DEBUG", &format!("hook {}: {}", event.name(), cmd));
 
             // Spawn async — don't block the TUI
-            let _ = Command::new("sh")
-                .args(["-c", &cmd])
+            let _ = crate::sys::shell_command(&cmd)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
@@ -118,8 +116,7 @@ impl HookRegistry {
 
             crate::logger::log("DEBUG", &format!("hook {}: {}", event.name(), cmd));
 
-            let _ = Command::new("sh")
-                .args(["-c", &cmd])
+            let _ = crate::sys::shell_command(&cmd)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
@@ -146,9 +143,8 @@ impl HookRegistry {
         for cmd in commands {
             crate::logger::log("DEBUG", &format!("hook {}: {}", event.name(), cmd));
 
-            let mut c = Command::new("sh");
-            c.args(["-c", cmd])
-                .stdin(std::process::Stdio::null())
+            let mut c = crate::sys::shell_command(cmd);
+            c.stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null());
             for (k, v) in vars {
@@ -284,6 +280,8 @@ mod tests {
         assert_eq!(result, "context at 75%");
     }
 
+    // The hook script is POSIX shell syntax.
+    #[cfg(unix)]
     #[test]
     fn fire_env_passes_the_variables_and_expands_no_placeholders() {
         // `on_escalation` has no session behind it, so the contract is

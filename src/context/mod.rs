@@ -423,6 +423,7 @@ pub(crate) mod tests_support {
     /// a configured signing key would prompt.
     /// Stage everything currently in the work tree, for a test that adds files
     /// after the fixture's initial commit.
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub fn stage_all(root: &Path) -> bool {
         git(root, &["add", "-A"])
     }

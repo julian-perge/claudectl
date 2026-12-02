@@ -289,7 +289,7 @@ pub fn detect_terminal() -> Terminal {
         return Terminal::Gnome;
     }
 
-    if is_wsl() && std::env::var_os("WT_SESSION").is_some() {
+    if (is_wsl() || cfg!(windows)) && std::env::var_os("WT_SESSION").is_some() {
         return Terminal::WindowsTerm;
     }
 
@@ -339,35 +339,17 @@ fn detect_by_native_env() -> Option<Terminal> {
 }
 
 fn ancestor_process_contains(needle: &str) -> bool {
-    let mut pid = unsafe { libc::getppid() } as u32;
+    let mut pid = crate::sys::parent_pid();
     let needle = needle.to_ascii_lowercase();
 
     for _ in 0..8 {
         if pid == 0 {
             break;
         }
-
-        let output = match std::process::Command::new("ps")
-            .args(["-o", "ppid=,comm=", "-p", &pid.to_string()])
-            .output()
-        {
-            Ok(output) => output,
-            Err(_) => return false,
-        };
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let line = stdout.trim();
-        if line.is_empty() {
+        let Some((parent, name, _)) = crate::sys::process_info(pid) else {
             break;
-        }
-
-        let mut parts = line.split_whitespace();
-        let parent = parts
-            .next()
-            .and_then(|value| value.parse::<u32>().ok())
-            .unwrap_or(0);
-        let command = parts.collect::<Vec<_>>().join(" ").to_ascii_lowercase();
-        if command.contains(&needle) {
+        };
+        if name.to_ascii_lowercase().contains(&needle) {
             return true;
         }
         pid = parent;
@@ -407,10 +389,7 @@ fn find_command_path(name: &str) -> Option<PathBuf> {
         return path.is_file().then_some(path);
     }
 
-    let path_var = std::env::var_os("PATH")?;
-    std::env::split_paths(&path_var)
-        .map(|dir| dir.join(name))
-        .find(|candidate| candidate.is_file())
+    crate::sys::which(name)
 }
 
 fn binary_check(name: &'static str) -> DoctorCheck {

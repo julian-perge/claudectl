@@ -143,25 +143,19 @@ fn check_binary_on_path() -> Check {
     // hooks resolve a different one (typical after `cargo install` on top
     // of a previous `brew install`).
     let running = std::env::current_exe().ok();
-    let on_path = std::process::Command::new("which")
-        .arg("claudectl")
-        .output()
-        .ok()
-        .and_then(|o| {
-            if !o.status.success() {
-                return None;
-            }
-            String::from_utf8(o.stdout)
-                .ok()
-                .map(|s| PathBuf::from(s.trim()))
-        });
+    let on_path = claudectl_core::sys::which("claudectl");
     match (running, on_path) {
-        (Some(r), Some(p)) if r.canonicalize().ok() == p.canonicalize().ok() => Check {
-            name: "binary on PATH".into(),
-            status: CheckStatus::Pass,
-            message: p.display().to_string(),
-            fix_hint: None,
-        },
+        (Some(r), Some(p))
+            if claudectl_core::paths::canonicalize(&r).ok()
+                == claudectl_core::paths::canonicalize(&p).ok() =>
+        {
+            Check {
+                name: "binary on PATH".into(),
+                status: CheckStatus::Pass,
+                message: p.display().to_string(),
+                fix_hint: None,
+            }
+        }
         (Some(r), Some(p)) => Check {
             name: "binary on PATH".into(),
             status: CheckStatus::Advisory,

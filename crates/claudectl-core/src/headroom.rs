@@ -4,7 +4,8 @@
 //!
 //! Probed with the platform's own tools (`sysctl`, `vm_stat`, `df` on macOS;
 //! `/proc` and `df` on Linux) rather than a system-info crate, for the same
-//! reason `process.rs` uses `ps`. Each parser is a pure function of the
+//! reason `process.rs` uses `ps`. Windows has none of these, so `sys.rs`
+//! asks the OS directly there. Each parser is a pure function of the
 //! command's output. A probe that fails leaves its field `None`: placement
 //! treats an unknown as not meeting a floor, never as plenty.
 
@@ -36,13 +37,23 @@ pub fn probe(disk_path: &Path, running_tasks: u32) -> Headroom {
     Headroom {
         mem_free_mb: mem_free_mb(),
         load_per_core: load_per_core(),
-        disk_free_mb: run("df", &["-Pk", &disk_path.to_string_lossy()])
-            .and_then(|o| parse_df_free_mb(&o)),
+        disk_free_mb: disk_free_mb(disk_path),
         running_tasks,
         max_tasks: None,
     }
 }
 
+#[cfg(unix)]
+fn disk_free_mb(disk_path: &Path) -> Option<u64> {
+    run("df", &["-Pk", &disk_path.to_string_lossy()]).and_then(|o| parse_df_free_mb(&o))
+}
+
+#[cfg(windows)]
+fn disk_free_mb(disk_path: &Path) -> Option<u64> {
+    crate::sys::disk_free_mb(disk_path)
+}
+
+#[cfg_attr(windows, allow(dead_code))]
 fn run(cmd: &str, args: &[&str]) -> Option<String> {
     let out = Command::new(cmd).args(args).output().ok()?;
     out.status
@@ -50,6 +61,7 @@ fn run(cmd: &str, args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn cores() -> Option<f64> {
     std::thread::available_parallelism()
         .ok()
@@ -68,7 +80,12 @@ fn mem_free_mb() -> Option<u64> {
         .and_then(|s| parse_meminfo_available_mb(&s))
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(windows)]
+fn mem_free_mb() -> Option<u64> {
+    crate::sys::mem_available_mb()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 fn mem_free_mb() -> Option<u64> {
     None
 }
@@ -87,6 +104,7 @@ fn load_per_core() -> Option<f64> {
     Some(one / cores()?)
 }
 
+/// Windows has no load average, so this stays unknown there.
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn load_per_core() -> Option<f64> {
     None

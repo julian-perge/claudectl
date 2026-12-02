@@ -60,8 +60,7 @@ pub struct AgentResult {
 pub fn run_agent(agent: &AgentConfig, prompt: &str) -> Result<AgentResult, String> {
     let full_command = format!("{} {}", agent.command, shell_escape(prompt));
 
-    let output = std::process::Command::new("sh")
-        .args(["-c", &full_command])
+    let output = claudectl_core::sys::shell_command(&full_command)
         .current_dir(&agent.cwd)
         .output()
         .map_err(|e| format!("failed to spawn agent '{}': {e}", agent.name))?;
@@ -88,7 +87,7 @@ pub fn find_agent<'a>(agents: &'a [AgentConfig], name: &str) -> Option<&'a Agent
 }
 
 fn shell_escape(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
+    claudectl_core::sys::shell_quote(s)
 }
 
 fn log_agent_output(agent_name: &str, stdout: &str, stderr: &str) {

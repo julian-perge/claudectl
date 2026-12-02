@@ -191,7 +191,8 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 // PSK generation and formatting
 // ────────────────────────────────────────────────────────────────────────────
 
-/// Generate a random 32-byte key from /dev/urandom, failing if it is unavailable.
+/// Generate a random 32-byte key from the OS random source (`/dev/urandom`,
+/// or `BCryptGenRandom` on Windows), failing if it is unavailable.
 ///
 /// Prefer this over `generate_psk` for any long-lived key whose compromise is
 /// not self-limiting. `generate_psk`'s fallback is predictable by design-tradeoff
@@ -199,14 +200,12 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 /// out-of-band on a LAN and not tolerable for, say, the root secret every
 /// capability-grant MAC derives from (#427).
 pub fn try_generate_psk() -> std::io::Result<[u8; 32]> {
-    use std::io::Read;
     let mut buf = [0u8; 32];
-    // read_exact, not read — the file is infinite and a short read is possible.
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut buf)?;
+    claudectl_core::sys::fill_random(&mut buf)?;
     Ok(buf)
 }
 
-/// Generate a random 32-byte PSK using /dev/urandom.
+/// Generate a random 32-byte PSK using the OS random source.
 pub fn generate_psk() -> [u8; 32] {
     if let Ok(buf) = try_generate_psk() {
         return buf;
@@ -215,8 +214,8 @@ pub fn generate_psk() -> [u8; 32] {
     // Fallback: seed from timestamps and pid.
     // WARNING: This fallback is NOT cryptographically secure — an attacker who knows
     // the process start time, PID, and thread ID can predict the key. Only used when
-    // /dev/urandom is unavailable (sandboxed/exotic environments). On Linux/macOS this
-    // path should never be reached.
+    // the OS random source is unavailable (sandboxed/exotic environments). On
+    // Linux, macOS and Windows this path should never be reached.
     let seed = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()

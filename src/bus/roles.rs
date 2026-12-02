@@ -120,7 +120,7 @@ fn resolve_by_pid_chain(conn: &Connection, chain: &[u32]) -> Result<Option<Role>
 /// Depth 8 comfortably covers `claude → bash → mcp-stdio-server` plus
 /// nested shells, tmux, etc.
 fn ancestor_pids() -> Vec<u32> {
-    ancestor_chain_of(unsafe { libc::getppid() } as u32)
+    ancestor_chain_of(claudectl_core::sys::parent_pid())
 }
 
 /// `start` and its parents, capped at depth 8 like `ancestor_pids`. For a
@@ -205,7 +205,13 @@ fn proc_info(pid: u32) -> Option<ProcInfo> {
     })
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(windows)]
+fn proc_info(pid: u32) -> Option<ProcInfo> {
+    let (ppid, name, _) = claudectl_core::sys::process_info(pid)?;
+    Some(ProcInfo { ppid, name })
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 fn proc_info(_pid: u32) -> Option<ProcInfo> {
     None
 }
@@ -231,11 +237,32 @@ pub const AGENT_PROGRAMS: &[&str] = &["claude", "codex"];
 /// matches that, so `--self` bound roles to a shell that exited a moment
 /// later, in Claude Code as much as anywhere (#527).
 pub fn agent_program_of(command: &str) -> Option<&'static str> {
-    let mut words = command.split_whitespace();
-    let base = |w: &str| w.rsplit('/').next().unwrap_or(w).to_ascii_lowercase();
+    let mut words = command.split_whitespace().map(|w| w.trim_matches('"'));
+    // Windows paths use `\` and name programs with an extension
+    // (`claude.exe`, `node.exe`).
+    let base = |w: &str| {
+        let name = w
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(w)
+            .to_ascii_lowercase();
+        name.strip_suffix(".exe")
+            .or_else(|| name.strip_suffix(".cmd"))
+            .map(str::to_string)
+            .unwrap_or(name)
+    };
     let mut program = base(words.next()?);
     if matches!(program.as_str(), "node" | "bun" | "deno") {
-        program = base(words.find(|w| !w.starts_with('-'))?);
+        let script = words.find(|w| !w.starts_with('-'))?;
+        // npm on Windows starts Claude Code as `node <prefix>\node_modules\
+        // @anthropic-ai\claude-code\cli.js`, with no `claude` link to run.
+        if script
+            .replace('\\', "/")
+            .contains("@anthropic-ai/claude-code/")
+        {
+            return Some("claude");
+        }
+        program = base(script);
         program = program.trim_end_matches(".js").to_string();
     }
     AGENT_PROGRAMS.iter().copied().find(|a| *a == program)
@@ -250,35 +277,29 @@ pub fn find_agent_ancestor() -> Option<(u32, &'static str)> {
         .find_map(|pid| agent_of_process(pid).map(|a| (pid, a)))
 }
 
-/// Fetch `ps -o command=` for a pid. Returns `None` when the pid is gone.
+/// The full command line of a pid. Returns `None` when the pid is gone.
 fn process_command_for(pid: u32) -> Option<String> {
-    let output = std::process::Command::new("ps")
-        .args(["-o", "command=", "-p", &pid.to_string()])
-        .env_clear()
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
+    #[cfg(windows)]
+    {
+        claudectl_core::sys::process_info(pid).map(|(_, _, command)| command)
     }
-    Some(String::from_utf8(output.stdout).ok()?.trim().to_string())
+    #[cfg(not(windows))]
+    {
+        let output = std::process::Command::new("ps")
+            .args(["-o", "command=", "-p", &pid.to_string()])
+            .env_clear()
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        Some(String::from_utf8(output.stdout).ok()?.trim().to_string())
+    }
 }
 
-/// Look up `ppid` for `pid` via `ps`. Returns `None` when the pid is gone
-/// or `ps` fails. Native `ps` keeps us off the sysinfo crate.
+/// The parent pid of `pid`. Returns `None` when the pid is gone.
 fn parent_pid_of(pid: u32) -> Option<u32> {
-    let output = std::process::Command::new("ps")
-        .args(["-o", "ppid=", "-p", &pid.to_string()])
-        .env_clear()
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    String::from_utf8(output.stdout)
-        .ok()?
-        .trim()
-        .parse::<u32>()
-        .ok()
+    claudectl_core::sys::parent_of(pid)
 }
 
 /// The role of *another* session, given its pid and cwd (#596). `resolve`
@@ -313,7 +334,7 @@ fn resolve_by_name(conn: &Connection, name: &str, _cwd: &Path) -> Result<RoleRes
 fn resolve_by_cwd(conn: &Connection, cwd: &Path) -> Result<RoleResolution, String> {
     let all = store::list_roles(conn)?;
     let cwd_canon = canonicalize_for_match(cwd);
-    let cwd_str = cwd_canon.to_string_lossy();
+    let cwd_str = claudectl_core::paths::slashes(&cwd_canon.to_string_lossy());
     let mut matches: Vec<Role> = all
         .into_iter()
         .filter(|r| {
@@ -323,9 +344,7 @@ fn resolve_by_cwd(conn: &Connection, cwd: &Path) -> Result<RoleResolution, Strin
         .map(Role::from)
         .collect();
     match matches.len() {
-        0 => Ok(RoleResolution::Unbound {
-            cwd: cwd_str.into_owned(),
-        }),
+        0 => Ok(RoleResolution::Unbound { cwd: cwd_str }),
         1 => Ok(RoleResolution::Resolved(matches.remove(0))),
         _ => Ok(RoleResolution::Ambiguous {
             candidates: matches.into_iter().map(|r| r.name).collect(),
@@ -356,7 +375,7 @@ pub fn owner_of_path(conn: &Connection, path: &Path) -> Result<Ownership, String
     // escape its root through a string prefix); the on-disk forms only when
     // it matched no selector, since they cost a canonicalize walk each.
     let normalized = normalize_lexically(path);
-    let literal = normalized.to_string_lossy().into_owned();
+    let literal = claudectl_core::paths::slashes(&normalized.to_string_lossy());
     let mut best = best_owners(&stems, std::slice::from_ref(&literal));
     if best.is_empty() {
         best = best_owners(&stems, &canonical_spellings(&normalized));
@@ -409,7 +428,11 @@ pub fn stem_covers(stem: &str, bare: bool, path: &str) -> bool {
 pub fn selector_covers(selector: &str, path: &Path) -> bool {
     let (stem, bare) = selector_stem(selector);
     let p = canonicalize_for_match(path);
-    stem_matches(&stem, bare, &p.to_string_lossy())
+    stem_matches(
+        &stem,
+        bare,
+        &claudectl_core::paths::slashes(&p.to_string_lossy()),
+    )
 }
 
 /// A selector's comparable stem and whether it is a *bare* prefix. Phase-1
@@ -423,7 +446,7 @@ fn selector_stem(selector: &str) -> (String, bool) {
     let raw = selector.trim_end_matches('*');
     let bare = selector.ends_with('*') && !raw.ends_with('/') && !raw.is_empty();
     let canon = canonicalize_for_match(Path::new(raw));
-    let stem = canon.to_string_lossy();
+    let stem = claudectl_core::paths::slashes(&canon.to_string_lossy());
     (stem.trim_end_matches('/').to_string(), bare)
 }
 
@@ -599,6 +622,7 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_file_reached_through_a_symlink_that_leaves_the_tree_is_still_owned() {
         let tmp = std::env::temp_dir().join(format!("owner-link-{}", std::process::id()));
@@ -670,7 +694,7 @@ mod tests {
         // A binding on an ancestor of the session (its shell, its pane) is
         // found the way `whoami` inside the session would find it. The
         // test process's parent is such an ancestor of the test itself.
-        let parent = unsafe { libc::getppid() } as u32;
+        let parent = claudectl_core::sys::parent_pid();
         upsert_role(&conn, "pane", "/repo", None, Some(parent)).unwrap();
         assert!(
             matches!(

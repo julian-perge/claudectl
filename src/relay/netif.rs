@@ -12,7 +12,9 @@
 //! `lan::bind_shared`). The filtering is a pure function, so the judgement about
 //! which addresses are worth advertising is testable without a network.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::IpAddr;
+#[cfg(unix)]
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 /// How many of our own addresses to advertise.
 ///
@@ -141,6 +143,7 @@ pub fn advertised_addrs(port: u16) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::{Ipv4Addr, Ipv6Addr};
 
     fn v4(s: &str) -> IpAddr {
         IpAddr::V4(s.parse::<Ipv4Addr>().unwrap())

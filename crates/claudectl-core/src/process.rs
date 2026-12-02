@@ -1,4 +1,6 @@
-use crate::session::{ClaudeSession, SessionStatus};
+use crate::session::ClaudeSession;
+#[cfg(any(unix, test))]
+use crate::session::SessionStatus;
 
 /// Check which PIDs are alive and fetch TTY, CPU%, MEM, command args — all via `ps`.
 /// No sysinfo dependency needed.
@@ -18,33 +20,66 @@ pub fn fetch_and_enrich(sessions: &mut [ClaudeSession]) {
         return;
     }
 
-    let pids: Vec<String> = sessions.iter().map(|s| s.pid.to_string()).collect();
-    let pid_arg = pids.join(",");
+    #[cfg(windows)]
+    {
+        let pids: Vec<u32> = sessions.iter().map(|s| s.pid).collect();
+        let stats = crate::sys::proc_stats(&pids);
+        apply_stats(&mut sessions, &stats);
+    }
 
-    let output = std::process::Command::new("ps")
-        .args(["-o", "pid=,tty=,%cpu=,rss=,command=", "-p", &pid_arg])
-        .env_clear()
-        .output();
+    #[cfg(unix)]
+    {
+        let pids: Vec<String> = sessions.iter().map(|s| s.pid.to_string()).collect();
+        let pid_arg = pids.join(",");
 
-    let output = match output {
-        Ok(o) => o,
-        Err(e) => {
-            crate::logger::log("ERROR", &format!("ps command failed: {e}"));
-            // `ps` being unavailable means liveness is *unknown*, not that
-            // everything died. This used to mark every session `Finished`,
-            // which was survivable only because `infer_status` immediately
-            // overwrote it; now that the verdict is sticky (#473) it would
-            // report a whole machine's sessions as dead.
-            //
-            // It is not hypothetical: busybox `ps` accepts neither `-o` nor
-            // `-p`, so on Alpine and other minimal images — a normal place to
-            // run an agent — this branch is the only one ever taken. Verified
-            // in a container: `ps -o pid=,tty=,%cpu=,rss=,command= -p <pid>`
-            // exits non-zero there while procps answers fine.
-            //
-            // `kill(pid, 0)` needs no external binary and answers the one
-            // question that matters. CPU and memory stay unknown, which is
-            // what they are.
+        let output = std::process::Command::new("ps")
+            .args(["-o", "pid=,tty=,%cpu=,rss=,command=", "-p", &pid_arg])
+            .env_clear()
+            .output();
+
+        let output = match output {
+            Ok(o) => o,
+            Err(e) => {
+                crate::logger::log("ERROR", &format!("ps command failed: {e}"));
+                // `ps` being unavailable means liveness is *unknown*, not that
+                // everything died. This used to mark every session `Finished`,
+                // which was survivable only because `infer_status` immediately
+                // overwrote it; now that the verdict is sticky (#473) it would
+                // report a whole machine's sessions as dead.
+                //
+                // It is not hypothetical: busybox `ps` accepts neither `-o` nor
+                // `-p`, so on Alpine and other minimal images — a normal place to
+                // run an agent — this branch is the only one ever taken. Verified
+                // in a container: `ps -o pid=,tty=,%cpu=,rss=,command= -p <pid>`
+                // exits non-zero there while procps answers fine.
+                //
+                // `kill(pid, 0)` needs no external binary and answers the one
+                // question that matters. CPU and memory stay unknown, which is
+                // what they are.
+                for s in sessions.iter_mut() {
+                    s.cpu_percent = 0.0;
+                    if pid_alive(s.pid) {
+                        if s.status == SessionStatus::Finished {
+                            s.status = SessionStatus::Unknown;
+                        }
+                    } else {
+                        s.status = SessionStatus::Finished;
+                    }
+                }
+                return;
+            }
+        };
+
+        // busybox `ps` takes neither `-o` nor `-p`. It still *runs*, so this is an
+        // `Ok(output)` with a non-zero status and empty stdout — indistinguishable
+        // from "every one of those pids is gone" unless we ask separately. On
+        // Alpine and other minimal images that is the only outcome there is, so
+        // without this check every session on the machine reads as dead.
+        if !output.status.success() && !ps_supports_query() {
+            crate::logger::log(
+                "WARN",
+                "ps cannot answer -o/-p (busybox?); falling back to kill(pid, 0) for liveness",
+            );
             for s in sessions.iter_mut() {
                 s.cpu_percent = 0.0;
                 if pid_alive(s.pid) {
@@ -57,51 +92,40 @@ pub fn fetch_and_enrich(sessions: &mut [ClaudeSession]) {
             }
             return;
         }
-    };
 
-    // busybox `ps` takes neither `-o` nor `-p`. It still *runs*, so this is an
-    // `Ok(output)` with a non-zero status and empty stdout — indistinguishable
-    // from "every one of those pids is gone" unless we ask separately. On
-    // Alpine and other minimal images that is the only outcome there is, so
-    // without this check every session on the machine reads as dead.
-    if !output.status.success() && !ps_supports_query() {
-        crate::logger::log(
-            "WARN",
-            "ps cannot answer -o/-p (busybox?); falling back to kill(pid, 0) for liveness",
-        );
-        for s in sessions.iter_mut() {
-            s.cpu_percent = 0.0;
-            if pid_alive(s.pid) {
-                if s.status == SessionStatus::Finished {
-                    s.status = SessionStatus::Unknown;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stats: Vec<crate::sys::ProcStat> = stdout
+            .lines()
+            .filter_map(|line| {
+                let fields: Vec<&str> = line.split_whitespace().collect();
+                if fields.len() < 5 {
+                    return None;
                 }
-            } else {
-                s.status = SessionStatus::Finished;
-            }
-        }
-        return;
+                Some(crate::sys::ProcStat {
+                    pid: fields[0].parse().ok()?,
+                    ppid: 0,
+                    tty: fields[1].to_string(),
+                    cpu_percent: fields[2].parse().unwrap_or(0.0),
+                    rss_kb: fields[3].parse().unwrap_or(0.0),
+                    command: fields[4..].join(" "),
+                })
+            })
+            .collect();
+        apply_stats(&mut sessions, &stats);
     }
+}
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-
-    // Collect alive PIDs from ps output
+/// Copy CPU, memory, tty and command-line data onto each session, and mark a
+/// session `Finished` when its pid is not in `stats` (or is no longer claude).
+fn apply_stats(sessions: &mut [&mut ClaudeSession], stats: &[crate::sys::ProcStat]) {
     let mut alive_pids = std::collections::HashSet::new();
 
-    for line in stdout.lines() {
-        let trimmed = line.trim();
-        let fields: Vec<&str> = trimmed.split_whitespace().collect();
-        if fields.len() < 5 {
-            continue;
-        }
-        let Ok(pid) = fields[0].parse::<u32>() else {
-            continue;
-        };
-        let tty = fields[1].to_string();
-        let cpu = fields[2].parse::<f32>().unwrap_or(0.0);
-        let rss_kb = fields[3].parse::<f64>().unwrap_or(0.0);
-        let mem_mb = rss_kb / 1024.0;
-        let command = fields[4..].join(" ");
-
+    for st in stats {
+        let pid = st.pid;
+        let tty = st.tty.clone();
+        let cpu = st.cpu_percent;
+        let mem_mb = st.rss_kb / 1024.0;
+        let command = st.command.clone();
         // Only count this PID as alive if it's actually a claude process.
         // PIDs get reused on macOS — a dead claude session's PID may belong
         // to an unrelated process now.
@@ -127,6 +151,10 @@ pub fn fetch_and_enrich(sessions: &mut [ClaudeSession]) {
                 // Extract args (everything after "claude")
                 if let Some(idx) = command.find("claude") {
                     let after_claude = &command[idx + 6..];
+                    // A Windows command line names `claude.exe`, with the
+                    // extension right after the name.
+                    let after_claude = after_claude.strip_prefix(".exe").unwrap_or(after_claude);
+                    let after_claude = after_claude.strip_prefix('"').unwrap_or(after_claude);
                     session.command_args = after_claude.trim().to_string();
                 }
 
@@ -166,6 +194,7 @@ pub fn fetch_and_enrich(sessions: &mut [ClaudeSession]) {
 /// tell a dead session from a crippled `ps`.
 ///
 /// pid 1 exists on every running Unix, so asking about it separates the two.
+#[cfg(unix)]
 fn ps_supports_query() -> bool {
     std::process::Command::new("ps")
         .args(["-o", "pid=", "-p", "1"])
@@ -184,14 +213,7 @@ fn ps_supports_query() -> bool {
 /// the process exists but belongs to another user — alive, not dead — so the
 /// errno is distinguished rather than testing `== 0`.
 pub fn pid_alive(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
-    }
-    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
-    if rc == 0 {
-        return true;
-    }
-    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    crate::sys::pid_alive(pid)
 }
 
 fn extract_session_meta(cmd: &[&str], session: &mut ClaudeSession) {
