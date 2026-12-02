@@ -12,7 +12,7 @@
 Run `claudectl doctor` first — it checks everything (PATH, hooks, plugin install, brain endpoint, bus, session discovery, terminal) and tells you the exact command to fix anything broken. For terminal-specific diagnostics, the legacy `claudectl --doctor` flag still works.
 
 - **GNOME Terminal**: Launch support is available; use tmux or Kitty if you need remote switching or input automation
-- **Windows Terminal on WSL**: Launch support is available when `cmd.exe /c wt.exe` works; use tmux or Kitty inside WSL for switching and input automation
+- **Windows Terminal**: Launch support is available when `wt.exe` works, from WSL or native Windows. For switch, input and approve, use WezTerm on native Windows, or tmux or Kitty inside WSL
 - **Ghostty**: Should work out of the box
 - **Kitty**: Add `allow_remote_control yes` to `~/.config/kitty/kitty.conf`
 - **Warp/iTerm2/Terminal.app**: Grant Automation/Accessibility permission in System Settings > Privacy & Security
@@ -55,6 +55,6 @@ It monitors any Claude Code process, regardless of how it was launched. Terminal
 Yes, but the value increases with concurrency. If you run one session, you already know where it is.
 
 **What about Windows?**
-Native Windows is not supported yet. WSL plus Windows Terminal can now launch new Claude tabs through `claudectl --new` or `n`, and WSL plus `tmux` remains the recommended setup when you also want switch/input/approve automation.
+claudectl runs natively on Windows 10 and later. Run Claude Code sessions in WezTerm when you want switch, input and approve automation. Windows Terminal can only launch new tabs. In WSL, `tmux` or Kitty also give the full set.
 
 For other issues, run with `--log` and [open an issue](https://github.com/mercurialsolo/claudectl/issues/new) with the log attached.

@@ -247,6 +247,16 @@ fn supported_actions(terminal: &Terminal) -> Vec<TerminalAction> {
             TerminalAction::Input,
             TerminalAction::Approve,
         ],
+        // Input needs the exact pane, which only Windows can read from the
+        // session's environment. See `wezterm::pane_id`.
+        #[cfg(windows)]
+        Terminal::WezTerm => vec![
+            TerminalAction::Launch,
+            TerminalAction::Switch,
+            TerminalAction::Input,
+            TerminalAction::Approve,
+        ],
+        #[cfg(not(windows))]
         Terminal::WezTerm => vec![TerminalAction::Launch, TerminalAction::Switch],
         #[cfg(target_os = "macos")]
         Terminal::Ghostty | Terminal::Warp | Terminal::ITerm2 | Terminal::Apple => vec![
@@ -287,6 +297,13 @@ pub fn detect_terminal() -> Terminal {
         || ancestor_process_contains("gnome-terminal")
     {
         return Terminal::Gnome;
+    }
+
+    // WezTerm before Windows Terminal: WezTerm started from a Windows Terminal
+    // tab inherits WT_SESSION, but Windows Terminal never sets WezTerm's
+    // variable.
+    if std::env::var_os("WEZTERM_EXECUTABLE").is_some() {
+        return Terminal::WezTerm;
     }
 
     if (is_wsl() || cfg!(windows)) && std::env::var_os("WT_SESSION").is_some() {
@@ -1000,10 +1017,12 @@ pub fn switch_to_terminal(session: &ClaudeSession) -> Result<(), String> {
 
     // Only require a TTY for terminals that match sessions by TTY name.
     // Kitty, Ghostty, and Warp use their own IPC (PID/cwd matching) and don't need it.
-    let needs_tty = matches!(
-        terminal,
-        Terminal::Tmux | Terminal::WezTerm | Terminal::Apple | Terminal::ITerm2
-    );
+    // WezTerm on Windows finds the pane from the session's environment.
+    let needs_tty = match terminal {
+        Terminal::Tmux | Terminal::Apple | Terminal::ITerm2 => true,
+        Terminal::WezTerm => !cfg!(windows),
+        _ => false,
+    };
     if needs_tty && session.tty.is_empty() {
         return Err("No TTY associated with this session".into());
     }
@@ -1023,7 +1042,7 @@ pub fn switch_to_terminal(session: &ClaudeSession) -> Result<(), String> {
         Terminal::WezTerm => wezterm::switch(session),
         Terminal::Tmux => tmux::switch(session),
         Terminal::WindowsTerm => Err(
-            "Windows Terminal currently supports WSL launch only. Use tmux or Kitty inside WSL for session switching."
+            "Windows Terminal can only launch new tabs. Use WezTerm on Windows, or tmux or Kitty inside WSL, for session switching."
                 .into(),
         ),
         #[cfg(target_os = "macos")]
@@ -1035,7 +1054,7 @@ pub fn switch_to_terminal(session: &ClaudeSession) -> Result<(), String> {
         #[cfg(target_os = "macos")]
         Terminal::Apple => apple::switch(session),
         Terminal::Unknown(name) => Err(format!(
-            "Unsupported terminal: {name}. Supported: GNOME Terminal, Windows Terminal on WSL (launch only), Ghostty, Warp, iTerm2, Kitty, WezTerm, Terminal.app, tmux. Run `claudectl --doctor` for details."
+            "Unsupported terminal: {name}. Supported: GNOME Terminal, Windows Terminal (launch only), Ghostty, Warp, iTerm2, Kitty, WezTerm, Terminal.app, tmux. Run `claudectl --doctor` for details."
         )),
         #[cfg(not(target_os = "macos"))]
         _ => Err("Terminal switching not supported on this platform. Run `claudectl --doctor` for details.".into()),
@@ -1049,8 +1068,10 @@ pub fn send_input(session: &ClaudeSession, text: &str) -> Result<(), String> {
         Terminal::Ghostty => ghostty::send_input(session, text),
         Terminal::Kitty => kitty::send_input(session, text),
         Terminal::Tmux => tmux::send_input(session, text),
+        #[cfg(windows)]
+        Terminal::WezTerm => wezterm::send_input(session, text),
         Terminal::WindowsTerm => Err(
-            "Windows Terminal currently supports WSL launch only. Use tmux or Kitty inside WSL for session input automation."
+            "Windows Terminal can only launch new tabs. Use WezTerm on Windows, or tmux or Kitty inside WSL, for session input automation."
                 .into(),
         ),
         #[cfg(target_os = "macos")]
@@ -1077,8 +1098,10 @@ pub fn approve_session(session: &ClaudeSession) -> Result<(), String> {
         Terminal::Ghostty => ghostty::approve(session),
         Terminal::Kitty => kitty::approve(session),
         Terminal::Tmux => tmux::send_input(session, "\r"),
+        #[cfg(windows)]
+        Terminal::WezTerm => wezterm::approve(session),
         Terminal::WindowsTerm => Err(
-            "Windows Terminal currently supports WSL launch only. Use tmux or Kitty inside WSL for approval automation."
+            "Windows Terminal can only launch new tabs. Use WezTerm on Windows, or tmux or Kitty inside WSL, for approval automation."
                 .into(),
         ),
         #[cfg(target_os = "macos")]
@@ -1271,6 +1294,20 @@ mod tests {
         with_clean_env(|| {
             unsafe { std::env::set_var("WEZTERM_EXECUTABLE", "/usr/bin/wezterm") };
             assert_eq!(detect_by_native_env(), Some(Terminal::WezTerm));
+        });
+    }
+
+    #[test]
+    fn wezterm_started_from_windows_terminal_is_still_wezterm() {
+        with_clean_env(|| {
+            unsafe {
+                std::env::set_var("WT_SESSION", "0e1f");
+                std::env::set_var(
+                    "WEZTERM_EXECUTABLE",
+                    "C:/Program Files/WezTerm/wezterm-gui.exe",
+                );
+            }
+            assert_eq!(detect_terminal(), Terminal::WezTerm);
         });
     }
 

@@ -522,7 +522,7 @@ impl BrainEngine {
             }
 
             // Spawn fresh session
-            match crate::terminals::launch_session(&session.cwd, Some(&summary), None) {
+            match launch_session(&session.cwd, Some(&summary), None) {
                 Ok(msg) => {
                     self.restarted_pids.insert(session.pid);
                     actions.push((
@@ -822,6 +822,20 @@ fn suggestion_to_rule_match(suggestion: &BrainSuggestion) -> RuleMatch {
         action: suggestion.action.clone(),
         message: suggestion.message.clone(),
     }
+}
+
+#[cfg(not(test))]
+use crate::terminals::launch_session;
+
+/// Tests reach the restart path, and the real launcher would open a terminal
+/// tab on the developer's screen for each run.
+#[cfg(test)]
+fn launch_session(
+    _cwd: &str,
+    _prompt: Option<&str>,
+    _resume: Option<&str>,
+) -> Result<String, String> {
+    Err("tests do not open terminals".into())
 }
 
 #[cfg(test)]

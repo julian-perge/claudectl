@@ -329,6 +329,99 @@ pub fn disk_free_mb(path: &std::path::Path) -> Option<u64> {
     (ok != 0).then_some(free / (1024 * 1024))
 }
 
+/// How busy all cores together are, from 0.0 (idle) to 1.0 (every core at
+/// 100%), averaged since the previous call. Windows only, because Windows has
+/// no load average. Unlike a load average it cannot pass 1.0.
+#[cfg(windows)]
+pub fn cpu_busy_fraction() -> Option<f64> {
+    win::cpu_busy_fraction()
+}
+
+/// A UDP socket on `0.0.0.0:port` with `SO_REUSEADDR` set, so other processes
+/// that also set it can bind the same port. Windows only: Unix callers set
+/// `SO_REUSEADDR` and `SO_REUSEPORT` with `libc` (`relay/lan.rs`).
+#[cfg(windows)]
+pub fn bind_udp_reusable(port: u16) -> std::io::Result<std::net::UdpSocket> {
+    use std::os::windows::io::FromRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{
+        AF_INET, INVALID_SOCKET, IPPROTO_UDP, SO_REUSEADDR, SOCK_DGRAM, SOCKADDR, SOCKADDR_IN,
+        SOL_SOCKET, WSA_FLAG_NO_HANDLE_INHERIT, WSA_FLAG_OVERLAPPED, WSADATA, WSAGetLastError,
+        WSASocketW, WSAStartup, bind, setsockopt,
+    };
+    let last_error = || std::io::Error::from_raw_os_error(unsafe { WSAGetLastError() });
+    // SAFETY: the socket is wrapped in a `UdpSocket` right after it is made,
+    // so every later error path closes it on drop. The address is zeroed and
+    // then filled, which is a valid `SOCKADDR_IN`.
+    unsafe {
+        // std starts Winsock only when it makes its first socket, and this
+        // socket may be the first. Winsock counts the calls, so a second
+        // start does no harm.
+        let mut data: WSADATA = std::mem::zeroed();
+        let rc = WSAStartup(0x0202, &mut data);
+        if rc != 0 {
+            return Err(std::io::Error::from_raw_os_error(rc));
+        }
+        // The same flags std uses, so child processes do not inherit the socket.
+        let raw = WSASocketW(
+            AF_INET.into(),
+            SOCK_DGRAM,
+            IPPROTO_UDP,
+            std::ptr::null(),
+            0,
+            WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT,
+        );
+        if raw == INVALID_SOCKET {
+            return Err(last_error());
+        }
+        let socket = std::net::UdpSocket::from_raw_socket(raw as _);
+        let on: i32 = 1;
+        if setsockopt(
+            raw,
+            SOL_SOCKET,
+            SO_REUSEADDR,
+            std::ptr::addr_of!(on).cast(),
+            std::mem::size_of_val(&on) as i32,
+        ) != 0
+        {
+            return Err(last_error());
+        }
+        let mut addr: SOCKADDR_IN = std::mem::zeroed();
+        addr.sin_family = AF_INET;
+        addr.sin_port = port.to_be();
+        if bind(
+            raw,
+            std::ptr::addr_of!(addr).cast::<SOCKADDR>(),
+            std::mem::size_of_val(&addr) as i32,
+        ) != 0
+        {
+            return Err(last_error());
+        }
+        Ok(socket)
+    }
+}
+
+/// The value of the environment variable `name` in the running process `pid`,
+/// or `None` when it is not set or the process cannot be read. Windows only.
+#[cfg(windows)]
+pub fn env_var_of(pid: u32, name: &str) -> Option<String> {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+    let pid = Pid::from_u32(pid);
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[pid]),
+        false,
+        ProcessRefreshKind::nothing().with_environ(UpdateKind::Always),
+    );
+    let prefix = format!("{name}=");
+    sys.process(pid)?.environ().iter().find_map(|entry| {
+        let entry = entry.to_string_lossy();
+        // Windows variable names ignore case.
+        let (head, value) = entry.split_at_checked(prefix.len())?;
+        head.eq_ignore_ascii_case(&prefix)
+            .then(|| value.to_string())
+    })
+}
+
 #[cfg(windows)]
 mod win {
     use super::ProcStat;
@@ -393,6 +486,18 @@ mod win {
         out
     }
 
+    pub fn cpu_busy_fraction() -> Option<f64> {
+        static PRIMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let mut sys = system().lock().ok()?;
+        if !PRIMED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            // The first refresh has nothing to compare with and reports 0%.
+            sys.refresh_cpu_usage();
+            std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
+        }
+        sys.refresh_cpu_usage();
+        Some((f64::from(sys.global_cpu_usage()) / 100.0).clamp(0.0, 1.0))
+    }
+
     /// The executable's file name, without directories, from a command line.
     pub fn exe_name(command: &str) -> String {
         let first = command.split_whitespace().next().unwrap_or("");
@@ -446,5 +551,28 @@ mod tests {
         let stats = proc_stats(&[std::process::id()]);
         assert_eq!(stats.len(), 1);
         assert!(!stats[0].command.is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn env_var_of_reads_a_variable_of_another_process() {
+        let mut child = std::process::Command::new("cmd")
+            .args(["/C", "ping -n 5 127.0.0.1 >NUL"])
+            .env("CLAUDECTL_TEST_PANE", "7")
+            .spawn()
+            .unwrap();
+        let pane = env_var_of(child.id(), "claudectl_test_pane");
+        let missing = env_var_of(child.id(), "CLAUDECTL_TEST_NOT_SET");
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(pane.as_deref(), Some("7"));
+        assert_eq!(missing, None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cpu_busy_fraction_is_between_zero_and_one() {
+        let busy = cpu_busy_fraction().unwrap();
+        assert!((0.0..=1.0).contains(&busy), "{busy}");
     }
 }

@@ -104,8 +104,16 @@ fn load_per_core() -> Option<f64> {
     Some(one / cores()?)
 }
 
-/// Windows has no load average, so this stays unknown there.
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+/// Windows has no load average, so the CPU busy fraction stands in for it.
+/// The two agree while a machine is not overloaded. Past that point a load
+/// average keeps rising and the busy fraction stops at 1.0, so a
+/// `max_load_per_core` above 1.0 never refuses a Windows machine.
+#[cfg(windows)]
+fn load_per_core() -> Option<f64> {
+    crate::sys::cpu_busy_fraction()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 fn load_per_core() -> Option<f64> {
     None
 }
@@ -220,7 +228,7 @@ mod tests {
     #[test]
     fn probing_this_machine_finds_something() {
         let h = probe(&std::env::temp_dir(), 0);
-        if cfg!(any(target_os = "macos", target_os = "linux")) {
+        if cfg!(any(target_os = "macos", target_os = "linux", windows)) {
             assert!(h.mem_free_mb.is_some(), "{h:?}");
             assert!(h.load_per_core.is_some(), "{h:?}");
             assert!(h.disk_free_mb.is_some(), "{h:?}");
