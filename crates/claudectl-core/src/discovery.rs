@@ -239,6 +239,26 @@ fn subagent_tmp_base() -> PathBuf {
     }
 }
 
+/// A session's subagent `tasks` directory under `base`. On Unix the project
+/// folder is the session's slug. On Windows Claude Code names it with a
+/// short hash instead (`%TEMP%\claude\<hash>\<sessionId>\tasks`), so the
+/// session id, which is unique, is looked up under every project folder.
+fn subagent_tasks_dir(base: &std::path::Path, session: &ClaudeSession) -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        let slug = cwd_to_slug(&session.cwd);
+        Some(base.join(slug).join(&session.session_id).join("tasks"))
+    }
+    #[cfg(windows)]
+    {
+        fs::read_dir(base)
+            .ok()?
+            .flatten()
+            .map(|e| e.path().join(&session.session_id).join("tasks"))
+            .find(|p| p.is_dir())
+    }
+}
+
 /// Feature #29: Scan for subagent task .jsonl files.
 /// Claude Code spawns sub-agents whose files live in:
 ///   /tmp/claude-{uid}/{project_slug}/{sessionId}/tasks/
@@ -261,8 +281,11 @@ pub fn scan_subagents(sessions: &mut [ClaudeSession]) {
             session.active_subagent_jsonl_paths.clear();
             continue;
         }
-        let slug = cwd_to_slug(&session.cwd);
-        let tasks_dir = tmp_base.join(&slug).join(&session.session_id).join("tasks");
+        let Some(tasks_dir) = subagent_tasks_dir(&tmp_base, session) else {
+            session.active_subagent_count = 0;
+            session.active_subagent_jsonl_paths.clear();
+            continue;
+        };
 
         if !tasks_dir.exists() {
             session.active_subagent_count = 0;
