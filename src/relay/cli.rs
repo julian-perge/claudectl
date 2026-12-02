@@ -37,10 +37,10 @@ pub enum RelayCommand {
         auth_token: Option<String>,
     },
 
-    /// Keep `relay serve` running across logout and reboot (#438, macOS)
+    /// Keep `relay serve` running across logout and reboot (#438)
     ///
-    /// Installs a launchd agent that starts the relay at login and restarts it
-    /// if it dies. Without this, nothing keeps a relay alive and the cluster
+    /// Installs a launchd agent, a systemd --user unit, or a Windows Task
+    /// Scheduler task that starts the relay at login and restarts it if it dies. Without this, nothing keeps a relay alive and the cluster
     /// view goes stale the moment you close a terminal.
     ///
     /// Re-run it to update the agent after changing ports or upgrading.
@@ -78,6 +78,21 @@ pub enum RelayCommand {
 
     /// Whether the background services are installed and running (#438, #546)
     AgentStatus,
+
+    /// Run a service with no console window and restart it when it exits.
+    /// The Windows task that `install-agent` makes runs this.
+    #[command(hide = true)]
+    AgentRun {
+        /// File that gets the service's standard output
+        #[arg(long)]
+        stdout_log: std::path::PathBuf,
+        /// File that gets the service's standard error
+        #[arg(long)]
+        stderr_log: std::path::PathBuf,
+        /// The service's command, program first
+        #[arg(last = true, required = true)]
+        argv: Vec<String>,
+    },
 
     /// Generate a raw PSK pairing code
     Pair,
@@ -245,6 +260,11 @@ pub fn dispatch_command(command: &RelayCommand, json_mode: bool) -> io::Result<(
         ),
         RelayCommand::UninstallAgent => cmd_uninstall_agent(json_mode),
         RelayCommand::AgentStatus => cmd_agent_status(json_mode),
+        RelayCommand::AgentRun {
+            stdout_log,
+            stderr_log,
+            argv,
+        } => cmd_agent_run(argv, stdout_log, stderr_log),
         RelayCommand::Pair => cmd_pair(json_mode),
         RelayCommand::Accept { code, peer_id } => cmd_accept(code, peer_id),
         RelayCommand::Connect { addr } => cmd_connect(addr),
@@ -1269,6 +1289,27 @@ fn cmd_install_agent(
     println!();
     println!("Remove them with: claudectl relay uninstall-agent");
     Ok(())
+}
+
+/// `relay agent-run`, the process the Windows task runs.
+#[cfg(windows)]
+fn cmd_agent_run(
+    argv: &[String],
+    stdout_log: &std::path::Path,
+    stderr_log: &std::path::Path,
+) -> io::Result<()> {
+    claudectl_core::sys::run_kept_alive(argv, stdout_log, stderr_log).map(|never| match never {})
+}
+
+#[cfg(not(windows))]
+fn cmd_agent_run(
+    _argv: &[String],
+    _stdout_log: &std::path::Path,
+    _stderr_log: &std::path::Path,
+) -> io::Result<()> {
+    Err(io::Error::other(
+        "relay agent-run is only for the Windows task; launchd and systemd restart the service themselves",
+    ))
 }
 
 /// `relay uninstall-agent` (#438, both services since #546).

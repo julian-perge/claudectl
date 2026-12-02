@@ -127,7 +127,7 @@ impl Service {
     /// — a name clash would mean installing one service overwrote the other,
     /// and that is worth catching on whichever machine runs the tests.
     #[cfg_attr(
-        target_os = "macos",
+        any(target_os = "macos", windows),
         allow(dead_code, reason = "used by tests and by the systemd install path")
     )]
     pub fn unit_name(self) -> &'static str {
@@ -405,7 +405,7 @@ pub fn service_path(service: Service) -> PathBuf {
     plist_path(service)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 pub fn service_path(service: Service) -> PathBuf {
     unit_path(service)
 }
@@ -540,14 +540,14 @@ pub fn uninstall(service: Service) -> Result<(bool, Option<String>), String> {
 // left running.
 
 /// Where the unit file lives.
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 pub fn unit_path(service: Service) -> PathBuf {
     let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
     unit_path_in(Path::new(&home), service)
 }
 
 /// Explicit home, so tests never read the ambient one.
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 pub fn unit_path_in(home: &Path, service: Service) -> PathBuf {
     home.join(".config")
         .join("systemd")
@@ -566,7 +566,7 @@ pub fn unit_path_in(home: &Path, service: Service) -> PathBuf {
 /// Logs go to the journal rather than to files. The launchd side writes files
 /// because launchd has no journal; duplicating that here would mean two places
 /// to look on one platform.
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 pub fn render_unit(binary: &Path, cfg: &ServiceConfig) -> String {
     let argv = cfg.argv(binary);
     // `argv` is already shell-free — systemd splits ExecStart on whitespace, so
@@ -602,7 +602,7 @@ pub fn render_unit(binary: &Path, cfg: &ServiceConfig) -> String {
     )
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn systemctl(args: &[&str]) -> Result<std::process::Output, String> {
     std::process::Command::new("systemctl")
         .arg("--user")
@@ -611,14 +611,14 @@ fn systemctl(args: &[&str]) -> Result<std::process::Output, String> {
         .map_err(|e| format!("systemctl --user {}: {e}", args.join(" ")))
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 pub fn is_loaded(service: Service) -> bool {
     systemctl(&["is-enabled", service.unit_name()])
         .map(|o| o.status.success())
         .unwrap_or(false)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 pub fn install(cfg: &ServiceConfig) -> Result<PathBuf, String> {
     let binary = resolve_binary()?;
     let service = cfg.service();
@@ -668,7 +668,7 @@ pub fn install(cfg: &ServiceConfig) -> Result<PathBuf, String> {
 
 /// `loginctl enable-linger`, the systemd equivalent of a launchd agent
 /// outliving the login session.
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn enable_linger() -> Result<(), String> {
     let user = std::env::var("USER").unwrap_or_default();
     let out = std::process::Command::new("loginctl")
@@ -685,7 +685,7 @@ fn enable_linger() -> Result<(), String> {
     ))
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 pub fn uninstall(service: Service) -> Result<(bool, Option<String>), String> {
     let path = unit_path(service);
     let existed = path.exists();
@@ -702,6 +702,233 @@ pub fn uninstall(service: Service) -> Result<(bool, Option<String>), String> {
         let _ = systemctl(&["daemon-reload"]);
     }
     Ok((existed, note))
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// Windows: Task Scheduler
+// ────────────────────────────────────────────────────────────────────────────
+//
+// A task that starts at logon runs `claudectl relay agent-run`, which hides
+// its console, runs the service with its output in the log files, and starts
+// it again when it exits (`claudectl_core::sys::run_kept_alive`). The task is
+// registered from an XML file, because only the XML form can turn off the
+// default 3-day time limit and the battery rules.
+
+/// The Task Scheduler task name.
+#[cfg(any(windows, test))]
+pub fn task_name(service: Service) -> &'static str {
+    match service {
+        Service::Relay => "claudectl-relay",
+        Service::Headless => "claudectl-headless",
+    }
+}
+
+/// Where the task's XML is kept, beside the service's logs.
+#[cfg(any(windows, test))]
+pub fn task_xml_path_in(home: &Path, service: Service) -> PathBuf {
+    home.join(".claudectl")
+        .join(service.dir_name())
+        .join("task.xml")
+}
+
+/// One argument quoted for a Windows command line, as `CommandLineToArgvW`
+/// reads it back.
+#[cfg(any(windows, test))]
+fn windows_quote(arg: &str) -> String {
+    if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
+        return arg.to_string();
+    }
+    let mut out = String::from("\"");
+    let mut backslashes = 0;
+    for c in arg.chars() {
+        match c {
+            '\\' => backslashes += 1,
+            '"' => {
+                // Backslashes before a quote are doubled, and the quote escaped.
+                out.extend(std::iter::repeat_n('\\', backslashes * 2 + 1));
+                out.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                out.extend(std::iter::repeat_n('\\', backslashes));
+                out.push(c);
+                backslashes = 0;
+            }
+        }
+    }
+    // Backslashes before the closing quote are doubled too.
+    out.extend(std::iter::repeat_n('\\', backslashes * 2));
+    out.push('"');
+    out
+}
+
+/// The task definition. `user` is `DOMAIN\name`, the account whose logon
+/// starts the task and whose session it runs in.
+#[cfg(any(windows, test))]
+pub fn render_task_xml(binary: &Path, cfg: &ServiceConfig, home: &Path, user: &str) -> String {
+    let service = cfg.service();
+    let (out_log, err_log) = log_paths_in(home, service);
+    let mut args = vec![
+        "relay".to_string(),
+        "agent-run".to_string(),
+        "--stdout-log".to_string(),
+        out_log.display().to_string(),
+        "--stderr-log".to_string(),
+        err_log.display().to_string(),
+        "--".to_string(),
+    ];
+    args.extend(cfg.argv(binary));
+    let arguments: Vec<String> = args.iter().map(|a| windows_quote(a)).collect();
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>{description}</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+      <UserId>{user}</UserId>
+    </LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>{user}</UserId>
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <RestartOnFailure>
+      <Interval>PT1M</Interval>
+      <Count>999</Count>
+    </RestartOnFailure>
+    <Enabled>true</Enabled>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>{command}</Command>
+      <Arguments>{arguments}</Arguments>
+      <WorkingDirectory>{home}</WorkingDirectory>
+    </Exec>
+  </Actions>
+</Task>
+"#,
+        description = xml_escape(service.description()),
+        user = xml_escape(user),
+        command = xml_escape(&binary.display().to_string()),
+        arguments = xml_escape(&arguments.join(" ")),
+        home = xml_escape(&home.display().to_string()),
+    )
+}
+
+#[cfg(windows)]
+pub fn task_xml_path(service: Service) -> PathBuf {
+    task_xml_path_in(&claudectl_core::helpers::dirs_home(), service)
+}
+
+#[cfg(windows)]
+pub fn service_path(service: Service) -> PathBuf {
+    task_xml_path(service)
+}
+
+#[cfg(windows)]
+fn schtasks(args: &[&str]) -> Result<std::process::Output, String> {
+    std::process::Command::new("schtasks")
+        .args(args)
+        .output()
+        .map_err(|e| format!("schtasks {}: {e}", args.join(" ")))
+}
+
+#[cfg(windows)]
+pub fn is_loaded(service: Service) -> bool {
+    schtasks(&["/Query", "/TN", task_name(service)]).is_ok_and(|o| o.status.success())
+}
+
+/// The account in `DOMAIN\name` form, which the task's logon trigger needs.
+#[cfg(windows)]
+fn current_user() -> Result<String, String> {
+    let name = std::env::var("USERNAME").map_err(|_| "USERNAME is not set".to_string())?;
+    Ok(match std::env::var("USERDOMAIN") {
+        Ok(domain) if !domain.is_empty() => format!("{domain}\\{name}"),
+        _ => name,
+    })
+}
+
+#[cfg(windows)]
+pub fn install(cfg: &ServiceConfig) -> Result<PathBuf, String> {
+    let binary = resolve_binary()?;
+    let service = cfg.service();
+    let home = claudectl_core::helpers::dirs_home();
+    let path = task_xml_path_in(&home, service);
+    let dir = path
+        .parent()
+        .ok_or_else(|| "task path has no parent".to_string())?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+
+    let rendered = render_task_xml(&binary, cfg, &home, &current_user()?);
+    // Task Scheduler reads the XML as UTF-16, as its declaration says.
+    let mut bytes = vec![0xFF, 0xFE];
+    bytes.extend(rendered.encode_utf16().flat_map(u16::to_le_bytes));
+    // See the launchd side: an unchanged task that is registered is left
+    // alone, so installing one service never restarts the other.
+    if is_loaded(service) && std::fs::read(&path).is_ok_and(|on_disk| on_disk == bytes) {
+        return Ok(path);
+    }
+    std::fs::write(&path, &bytes).map_err(|e| format!("write {}: {e}", path.display()))?;
+
+    // A replaced task keeps its old process until it is ended.
+    if is_loaded(service) {
+        let _ = schtasks(&["/End", "/TN", task_name(service)]);
+    }
+    let path_arg = path.display().to_string();
+    for args in [
+        vec![
+            "/Create",
+            "/TN",
+            task_name(service),
+            "/XML",
+            &path_arg,
+            "/F",
+        ],
+        vec!["/Run", "/TN", task_name(service)],
+    ] {
+        let out = schtasks(&args)?;
+        if !out.status.success() {
+            return Err(format!(
+                "schtasks {} failed: {}",
+                args[0],
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+    }
+    Ok(path)
+}
+
+#[cfg(windows)]
+pub fn uninstall(service: Service) -> Result<(bool, Option<String>), String> {
+    let path = task_xml_path(service);
+    let loaded = is_loaded(service);
+    let mut note = None;
+    if loaded {
+        let _ = schtasks(&["/End", "/TN", task_name(service)]);
+        let delete = schtasks(&["/Delete", "/TN", task_name(service), "/F"])?;
+        if !delete.status.success() {
+            note = Some(format!(
+                "schtasks /Delete failed: {}",
+                String::from_utf8_lossy(&delete.stderr).trim()
+            ));
+        }
+    }
+    let existed = path.exists();
+    if existed {
+        std::fs::remove_file(&path).map_err(|e| format!("remove {}: {e}", path.display()))?;
+    }
+    Ok((existed || loaded, note))
 }
 
 #[cfg(test)]
@@ -998,7 +1225,7 @@ mod tests {
     // The systemd half, rendered and checked without installing anything —
     // neither CI nor a container can meaningfully run `systemd --user`, so the
     // unit text is what gets asserted (#546). Same approach as the plist above.
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(unix, not(target_os = "macos")))]
     mod systemd {
         use super::*;
 
@@ -1099,6 +1326,85 @@ mod tests {
             assert!(!unit.contains("relay serve"), "{unit}");
             assert!(unit.contains("Restart=always"), "{unit}");
             assert!(unit.contains("WantedBy=default.target"), "{unit}");
+        }
+    }
+
+    // The Task Scheduler half, rendered and checked without registering a task.
+    mod task_scheduler {
+        use super::*;
+
+        fn windows_home() -> PathBuf {
+            PathBuf::from(r"C:\Users\Test User")
+        }
+
+        #[test]
+        fn each_service_has_its_own_task_and_xml() {
+            assert_ne!(task_name(Service::Relay), task_name(Service::Headless));
+            assert_ne!(
+                task_xml_path_in(&windows_home(), Service::Relay),
+                task_xml_path_in(&windows_home(), Service::Headless)
+            );
+        }
+
+        #[test]
+        fn arguments_are_quoted_the_way_windows_splits_them() {
+            assert_eq!(windows_quote("serve"), "serve");
+            assert_eq!(windows_quote(""), r#""""#);
+            assert_eq!(
+                windows_quote(r"C:\Program Files\x"),
+                r#""C:\Program Files\x""#
+            );
+            assert_eq!(
+                windows_quote(r"C:\dir with space\"),
+                r#""C:\dir with space\\""#
+            );
+            assert_eq!(windows_quote(r#"say "hi""#), r#""say \"hi\"""#);
+        }
+
+        #[test]
+        fn the_task_starts_at_logon_with_no_time_limit() {
+            let xml = render_task_xml(
+                Path::new(r"C:\Users\Test User\.local\bin\claudectl.exe"),
+                &ServiceConfig::Relay(AgentConfig::default()),
+                &windows_home(),
+                r"PC\test",
+            );
+            assert!(xml.contains("<LogonTrigger>"), "{xml}");
+            assert!(xml.contains(r"<UserId>PC\test</UserId>"), "{xml}");
+            assert!(
+                xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"),
+                "{xml}"
+            );
+            assert!(xml.contains("<StopIfGoingOnBatteries>false"), "{xml}");
+        }
+
+        #[test]
+        fn the_task_runs_agent_run_around_the_service_argv() {
+            let xml = render_task_xml(
+                Path::new(r"C:\Users\Test User\.local\bin\claudectl.exe"),
+                &ServiceConfig::Relay(AgentConfig {
+                    port: Some(9847),
+                    ..AgentConfig::default()
+                }),
+                &windows_home(),
+                r"PC\test",
+            );
+            assert!(
+                xml.contains(r"<Command>C:\Users\Test User\.local\bin\claudectl.exe</Command>"),
+                "{xml}"
+            );
+            // The home path has a space, so the log paths and the binary are
+            // quoted; XML escapes the quotes.
+            assert!(
+                xml.contains("relay agent-run --stdout-log &quot;C:"),
+                "{xml}"
+            );
+            assert!(
+                xml.contains(
+                    r"-- &quot;C:\Users\Test User\.local\bin\claudectl.exe&quot; relay serve --port 9847</Arguments>"
+                ),
+                "{xml}"
+            );
         }
     }
 }

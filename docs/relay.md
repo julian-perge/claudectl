@@ -273,6 +273,14 @@ Details worth knowing:
 
 The same commands. `install-agent` writes a real `systemd --user` unit — `~/.config/systemd/user/claudectl-relay.service`, and `claudectl-headless.service` with `--headless` — runs `daemon-reload` and `enable --now`, then calls `loginctl enable-linger` so the unit survives logout the way a launchd agent does.
 
+### Windows
+
+The same commands. `install-agent` registers a Task Scheduler task, `claudectl-relay`, and `claudectl-headless` with `--headless`. The task starts at logon and has no time limit. It runs `claudectl relay agent-run`, which hides its console window, runs the service with its output in the same `agent.out.log` and `agent.err.log` files as on macOS, and starts it again 5 seconds after it exits. Stopping the task stops the service too. The task definition is kept at `~/.claudectl/relay/task.xml`.
+
+The relay runs only while you are logged on, like a launchd agent.
+
+### Lingering on Linux
+
 Lingering needs policy permission. If it is refused, the install still succeeds and prints the command to run by hand:
 
 ```bash
@@ -870,9 +878,9 @@ address is resolved `--http-addr` first, then `http_addr`, then `127.0.0.1`.
 |---------|-------------|
 | `relay serve [--port N]` | Start the relay listener |
 | `relay serve --http-port N --auth-token T [--http-addr ADDR]` | Also start the coordinator HTTP API. `--http-addr` defaults to `127.0.0.1` |
-| `relay install-agent [--port N] [--http-port N] [--http-addr ADDR] [--auth-token T]` | macOS: keep the relay alive across logout and reboot |
+| `relay install-agent [--port N] [--http-port N] [--http-addr ADDR] [--auth-token T]` | Keep the relay alive across logout and reboot (launchd, `systemd --user`, or Task Scheduler) |
 | `relay agent-status` | Whether the launchd agent is installed and running |
-| `relay uninstall-agent` | Remove the launchd agent |
+| `relay uninstall-agent` | Remove the background services |
 | `relay invite [--qr] [--words]` | Generate invite code/link/phrase |
 | `relay join <code>` | Join using any invite format |
 | `relay discover` | Scan LAN for nearby instances |
