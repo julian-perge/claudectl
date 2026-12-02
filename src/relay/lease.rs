@@ -23,6 +23,7 @@
 //!   own lease and is told it's granted, instead of creating a second one.
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
@@ -423,6 +424,10 @@ pub fn is_request(t: MessageType) -> bool {
 /// can take ours, and a retry is safe because a claim names its lease id. The
 /// CLI uses `REQUEST_ATTEMPTS` and `REQUEST_TIMEOUT`; the lease hook uses less,
 /// because it runs inside a tool call.
+///
+/// `sent` is set once the request has gone to the authority. When it was sent
+/// and no attempt got an answer, the error starts with `NO_ANSWER`, even if a
+/// later attempt could not connect.
 pub fn request_with(
     authority: &str,
     identity: &PeerId,
@@ -430,6 +435,7 @@ pub fn request_with(
     payload: Value,
     attempts: u32,
     answer_timeout: Duration,
+    sent: &AtomicBool,
 ) -> Result<Value, String> {
     let request_id = payload
         .get("request_id")
@@ -482,6 +488,7 @@ pub fn request_with(
                 .lock()
                 .map_err(|_| "registry lock poisoned".to_string())?
                 .send_to(&remote, &msg)?;
+            sent.store(true, Ordering::SeqCst);
             match await_result(&registry, &request_id, answer_timeout) {
                 Some(reply) => return Ok(reply),
                 None => {
@@ -490,6 +497,9 @@ pub fn request_with(
                 }
             }
         }
+    }
+    if sent.load(Ordering::SeqCst) {
+        return Err(format!("{NO_ANSWER} '{authority}'"));
     }
     Err(last_err)
 }

@@ -54,12 +54,18 @@ const RECHECK_SECS: u64 = 240;
 /// After the hook could not reach the authority, it does not ask it again for
 /// this long, so that every edit does not wait for a dead relay.
 const RELAY_BACKOFF_SECS: u64 = 120;
+/// After this many calls in a row were sent and got no answer, the hook does
+/// not ask for `NO_ANSWER_BACKOFF_SECS`. One call without an answer is normal
+/// when two requests from this machine meet at the authority. A run of them
+/// means that the authority accepts connections and does not answer.
+const NO_ANSWER_STREAK: u32 = 2;
+const NO_ANSWER_BACKOFF_SECS: u64 = 60;
 /// The most one authority call may take, connection included.
 pub const CALL_BUDGET: Duration = Duration::from_secs(5);
 /// Each event's time limit. `pre` stays under its 10 s hook timeout, `post`
 /// under its 15 s.
-const PRE_BUDGET: Duration = Duration::from_secs(8);
-const POST_BUDGET: Duration = Duration::from_secs(12);
+const PRE_BUDGET: Duration = Duration::from_secs(7);
+const POST_BUDGET: Duration = Duration::from_secs(10);
 const END_WORKER_BUDGET: Duration = Duration::from_secs(60);
 /// How long a hook waits for another hook of its session to finish with the
 /// state file, and when it takes over a lock file that a killed hook left.
@@ -135,9 +141,16 @@ pub struct State {
     /// The last fetch per repo root, keyed by `root_key`.
     #[serde(default)]
     pub fetches: BTreeMap<String, FetchMark>,
-    /// When the authority last failed to answer.
+    /// When the hook last could not reach the authority.
     #[serde(default)]
     pub relay_failed_at: Option<u64>,
+    /// How many calls in a row were sent and got no answer.
+    #[serde(default)]
+    pub no_answer_streak: u32,
+    /// When the last streak of `NO_ANSWER_STREAK` calls without an answer
+    /// ended.
+    #[serde(default)]
+    pub no_answer_at: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -165,6 +178,45 @@ impl State {
     fn relay_backed_off(&self, now: u64) -> bool {
         self.relay_failed_at
             .is_some_and(|t| now < t.saturating_add(RELAY_BACKOFF_SECS))
+            || self
+                .no_answer_at
+                .is_some_and(|t| now < t.saturating_add(NO_ANSWER_BACKOFF_SECS))
+    }
+
+    /// Record how an authority call ended: answered, sent without an
+    /// answer, or not sent.
+    fn record_call<T>(&mut self, result: &Result<T, CallError>, now: u64) {
+        match result {
+            Ok(_) => {
+                self.relay_failed_at = None;
+                self.no_answer_streak = 0;
+                self.no_answer_at = None;
+            }
+            Err(CallError::NoAnswer) => {
+                self.no_answer_streak += 1;
+                if self.no_answer_streak >= NO_ANSWER_STREAK {
+                    self.no_answer_at = Some(now);
+                }
+            }
+            Err(CallError::Unreachable(_)) => self.relay_failed_at = Some(now),
+        }
+    }
+
+    fn relay_health(&self) -> (Option<u64>, u32, Option<u64>) {
+        (
+            self.relay_failed_at,
+            self.no_answer_streak,
+            self.no_answer_at,
+        )
+    }
+
+    fn set_relay_health(
+        &mut self,
+        (failed_at, streak, no_answer_at): (Option<u64>, u32, Option<u64>),
+    ) {
+        self.relay_failed_at = failed_at;
+        self.no_answer_streak = streak;
+        self.no_answer_at = no_answer_at;
     }
 }
 
@@ -207,20 +259,48 @@ pub fn save_state(dir: &Path, session: &str, state: &State) -> std::io::Result<(
 }
 
 /// A lock file that keeps two hooks of one session from saving over each
-/// other's change. Dropping it removes the file.
-struct StateLock(PathBuf);
+/// other's change. It holds a token unique to its taker. Dropping it removes
+/// the file only while the file still holds that token, so a hook whose stale
+/// lock another hook took over does not remove the new lock.
+struct StateLock {
+    path: PathBuf,
+    token: String,
+}
 
 impl Drop for StateLock {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        if std::fs::read_to_string(&self.path).is_ok_and(|t| t == self.token) {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
+}
+
+fn unique_token() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut random = [0u8; 8];
+    let _ = claudectl_core::sys::fill_random(&mut random);
+    let random: String = random.iter().map(|b| format!("{b:02x}")).collect();
+    format!("{}-{nanos}-{random}", std::process::id())
+}
+
+fn is_stale(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age > LOCK_STALE)
 }
 
 /// Take the session's lock file, waiting up to `wait`. A lock file older than
 /// `LOCK_STALE` belongs to a hook that was killed, and is taken over.
 fn lock_state(dir: &Path, session: &str, wait: Duration) -> Option<StateLock> {
+    use std::io::Write;
     std::fs::create_dir_all(dir).ok()?;
     let path = dir.join(format!("{session}.lock"));
+    let token = unique_token();
     let deadline = Instant::now() + wait;
     loop {
         match std::fs::OpenOptions::new()
@@ -228,15 +308,13 @@ fn lock_state(dir: &Path, session: &str, wait: Duration) -> Option<StateLock> {
             .create_new(true)
             .open(&path)
         {
-            Ok(_) => return Some(StateLock(path)),
+            Ok(mut file) => {
+                let _ = file.write_all(token.as_bytes());
+                return Some(StateLock { path, token });
+            }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                let stale = std::fs::metadata(&path)
-                    .and_then(|m| m.modified())
-                    .ok()
-                    .and_then(|t| t.elapsed().ok())
-                    .is_some_and(|age| age > LOCK_STALE);
-                if stale {
-                    let _ = std::fs::remove_file(&path);
+                if is_stale(&path) {
+                    take_over_stale(&path, &token);
                     continue;
                 }
                 if Instant::now() >= deadline {
@@ -249,12 +327,27 @@ fn lock_state(dir: &Path, session: &str, wait: Duration) -> Option<StateLock> {
     }
 }
 
+/// Move a stale lock file aside. A rename is atomic, so when two hooks find
+/// the same stale lock, only one of them moves it. Between the age check and
+/// the rename, another hook can replace the stale lock with a live one. The
+/// moved file is then young, and is linked back unless a third lock exists.
+fn take_over_stale(path: &Path, token: &str) {
+    let aside = path.with_extension(format!("lock.{token}"));
+    if std::fs::rename(path, &aside).is_err() {
+        return;
+    }
+    if !is_stale(&aside) {
+        let _ = std::fs::hard_link(&aside, path);
+    }
+    let _ = std::fs::remove_file(&aside);
+}
+
 /// Load the state, change it and save it under the session's lock. A hook
 /// decides on the state it loaded at its start and applies only its own
 /// changes here, so a change another hook saved in between is kept. When the
-/// lock is not free in time, the change is saved without it.
-fn update_state(dir: &Path, session: &str, change: impl FnOnce(&mut State)) {
-    let _lock = lock_state(dir, session, LOCK_WAIT);
+/// lock is not free within `wait`, the change is saved without it.
+fn update_state(dir: &Path, session: &str, wait: Duration, change: impl FnOnce(&mut State)) {
+    let _lock = lock_state(dir, session, wait);
     let mut state = load_state(dir, session);
     change(&mut state);
     let _ = save_state(dir, session, &state);
@@ -615,6 +708,12 @@ impl Ctx<'_> {
     fn has_time_for_a_call(&self) -> bool {
         Instant::now() + CALL_BUDGET <= self.deadline
     }
+
+    /// How long to wait for the state lock: `LOCK_WAIT`, or less when the
+    /// deadline is closer.
+    fn lock_wait(&self) -> Duration {
+        LOCK_WAIT.min(self.deadline.saturating_duration_since(Instant::now()))
+    }
 }
 
 fn session_of(input: &Value) -> Option<&str> {
@@ -684,18 +783,14 @@ pub fn pre(input: &Value, ctx: &Ctx) -> Option<String> {
         (lease, git_check.join().unwrap_or((None, None)))
     });
 
-    update_state(&ctx.state_dir, session, |state| {
+    update_state(&ctx.state_dir, session, ctx.lock_wait(), |state| {
         if let Some(resource) = &resource {
-            state.leases.retain(|l| &l.resource != resource);
-            state.leases.extend(
-                work.leases
-                    .iter()
-                    .filter(|l| &l.resource == resource)
-                    .cloned(),
-            );
+            let entry = |s: &State| s.leases.iter().find(|l| &l.resource == resource).cloned();
+            let loaded_id = entry(&loaded).map(|l| l.lease_id);
+            merge_lease(state, resource, loaded_id.as_deref(), entry(&work));
         }
-        if work.relay_failed_at != loaded.relay_failed_at {
-            state.relay_failed_at = work.relay_failed_at;
+        if work.relay_health() != loaded.relay_health() {
+            state.set_relay_health(work.relay_health());
         }
         if let Some(ok) = fetched {
             state.fetches.insert(key, FetchMark { at: ctx.now, ok });
@@ -704,6 +799,43 @@ pub fn pre(input: &Value, ctx: &Ctx) -> Option<String> {
 
     let notices: Vec<String> = [lease_notice, pull_notice].into_iter().flatten().collect();
     (!notices.is_empty()).then(|| notices.join("\n"))
+}
+
+/// Apply `pre`'s result for one resource to freshly loaded state. `loaded_id`
+/// is the lease id `pre` started with, `ours` the entry it ended with.
+///
+/// - A new claim (a lease id `pre` did not start with) replaces the entry.
+/// - A refresh of the lease `pre` started with is kept only while the fresh
+///   state still has that lease: a `post` that ran in parallel may have
+///   released it.
+/// - A lease `pre` dropped is removed only if the fresh state still has it.
+fn merge_lease(
+    state: &mut State,
+    resource: &str,
+    loaded_id: Option<&str>,
+    ours: Option<HeldLease>,
+) {
+    let fresh = state.leases.iter().position(|l| l.resource == resource);
+    let fresh_id = fresh.map(|i| state.leases[i].lease_id.clone());
+    match ours {
+        Some(entry) if Some(entry.lease_id.as_str()) != loaded_id => {
+            state.leases.retain(|l| l.resource != resource);
+            state.leases.push(entry);
+        }
+        Some(entry) => {
+            if let Some(i) = fresh.filter(|_| fresh_id.as_deref() == Some(entry.lease_id.as_str()))
+            {
+                state.leases[i] = entry;
+            }
+        }
+        None => {
+            if let Some(i) =
+                fresh.filter(|_| loaded_id.is_some() && fresh_id.as_deref() == loaded_id)
+            {
+                state.leases.remove(i);
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -760,38 +892,39 @@ fn lease_part(
         state.leases[i].last_edit = now;
         if now < state.leases[i].checked_at.saturating_add(RECHECK_SECS)
             || state.relay_backed_off(now)
-            || !ctx.has_time_for_a_call()
         {
             return done(None);
         }
         let reason = claim_reason(root, &ctx.host);
+        if !ctx.has_time_for_a_call() {
+            return done(None);
+        }
         let lease_id = state.leases[i].lease_id.clone();
-        match authority.claim(&lease_id, session, &resource, &reason) {
+        let result = authority.claim(&lease_id, session, &resource, &reason);
+        state.record_call(&result, now);
+        match result {
             Ok(ClaimReply::Granted) => {
                 state.leases[i].checked_at = now;
-                state.relay_failed_at = None;
                 return done(None);
             }
             Ok(ClaimReply::Conflict { holder, reason }) => {
                 state.leases.remove(i);
-                state.relay_failed_at = None;
                 return done(Some(conflict_notice(&target.folder, &holder, &reason)));
             }
             Ok(ClaimReply::Refused(_)) => {
                 state.leases.remove(i);
             }
-            Err(CallError::NoAnswer) => return done(None),
-            Err(CallError::Unreachable(_)) => {
-                state.relay_failed_at = Some(now);
-                return done(None);
-            }
+            Err(_) => return done(None),
         }
     }
-    if state.relay_backed_off(now) || !ctx.has_time_for_a_call() {
+    if state.relay_backed_off(now) {
+        return done(None);
+    }
+    let reason = claim_reason(root, &ctx.host);
+    if !ctx.has_time_for_a_call() {
         return done(None);
     }
 
-    let reason = claim_reason(root, &ctx.host);
     let lease_id = super::store::gen_id("lease");
     let held = |checked_at| HeldLease {
         resource: resource.clone(),
@@ -801,25 +934,22 @@ fn lease_part(
         checked_at,
         last_edit: now,
     };
-    match authority.claim(&lease_id, session, &resource, &reason) {
+    let result = authority.claim(&lease_id, session, &resource, &reason);
+    state.record_call(&result, now);
+    match result {
         Ok(ClaimReply::Granted) => {
             state.leases.push(held(now));
-            state.relay_failed_at = None;
             done(None)
         }
         Ok(ClaimReply::Conflict { holder, reason }) => {
-            state.relay_failed_at = None;
             done(Some(conflict_notice(&target.folder, &holder, &reason)))
         }
         Ok(ClaimReply::Refused(_)) => done(None),
-        Err(err) => {
+        Err(_) => {
             // The claim may have reached the authority. Keeping its id makes
             // the next edit ask again with it, which either confirms the lease
             // or creates it.
             state.leases.push(held(0));
-            if matches!(err, CallError::Unreachable(_)) {
-                state.relay_failed_at = Some(now);
-            }
             done(None)
         }
     }
@@ -868,7 +998,7 @@ pub fn post(input: &Value, ctx: &Ctx) {
         }
         _ => BTreeSet::new(),
     };
-    update_state(&ctx.state_dir, session, |state| {
+    update_state(&ctx.state_dir, session, ctx.lock_wait(), |state| {
         if let Some(target) = &edited {
             for l in state.leases.iter_mut().filter(|l| is_edited(l, target)) {
                 l.last_edit = ctx.now;
@@ -949,18 +1079,19 @@ pub fn end(input: &Value, ctx: &Ctx, start_worker: impl FnOnce(&str) -> std::io:
     remove_state(&ctx.state_dir, session);
 }
 
-/// The end worker: release every fleet lease the authority lists for the
-/// session, then delete its state. It asks the authority even when there is
-/// no state file, because a hook killed before it saved can leave a granted
-/// lease that no file records.
+/// The end worker: delete the session's state, then release every fleet lease
+/// the authority lists for the session. The state goes first, so a worker
+/// that dies leaves none behind. It asks the authority even when there was no
+/// state file, because a hook killed before it saved can leave a granted lease
+/// that no file records.
 pub fn end_worker(session: &str, ctx: &Ctx) {
     if !valid_session(session) {
         return;
     }
+    remove_state(&ctx.state_dir, session);
     if let Some(authority) = ctx.authority {
         release_resources(authority, session, None, ctx);
     }
-    remove_state(&ctx.state_dir, session);
 }
 
 /// Start `claudectl coord lease-hook end-worker <session>` as a process that
@@ -1102,22 +1233,35 @@ mod relay_authority {
     }
 
     /// One request, on a thread, so that a dial to a machine that is off
-    /// cannot hold the hook past `CALL_BUDGET`. Running out of budget counts as
-    /// unreachable: the answers alone take at most 3.6 s, so the connections
-    /// were slow.
+    /// cannot hold the hook past `CALL_BUDGET`. When the budget runs out after
+    /// the request was sent, the authority was reached and did not answer.
+    ///
+    /// A thread that runs out of budget keeps running, and can still get its
+    /// answer later. It cannot take the answer to the next call: each call
+    /// dials its own connection with its own registry, and `request_with`
+    /// accepts only a reply with its own request id.
     fn call(msg_type: MessageType, payload: Value) -> Result<Value, CallError> {
         let (tx, rx) = std::sync::mpsc::channel();
+        let sent = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sent_by_thread = sent.clone();
         std::thread::spawn(move || {
-            let reply = crate::coord::cli::fleet_ask(msg_type, payload, ATTEMPTS, ANSWER_TIMEOUT)
-                .map_err(|e| e.to_string());
+            let reply = crate::coord::cli::fleet_ask(
+                msg_type,
+                payload,
+                ATTEMPTS,
+                ANSWER_TIMEOUT,
+                &sent_by_thread,
+            )
+            .map_err(|e| e.to_string());
             let _ = tx.send(reply);
         });
         match rx.recv_timeout(CALL_BUDGET) {
             Ok(Ok(reply)) => Ok(reply),
             Ok(Err(e)) if e.starts_with(NO_ANSWER) => Err(CallError::NoAnswer),
             Ok(Err(e)) => Err(CallError::Unreachable(e)),
+            Err(_) if sent.load(std::sync::atomic::Ordering::SeqCst) => Err(CallError::NoAnswer),
             Err(_) => Err(CallError::Unreachable(
-                "no answer from the lease authority in time".to_string(),
+                "could not reach the lease authority in time".to_string(),
             )),
         }
     }
@@ -1909,7 +2053,9 @@ mod tests {
         let mut first = State::default();
         first.leases.push(lease("a", 1));
         save_state(dir.path(), "s1", &first).unwrap();
-        update_state(dir.path(), "s1", |s| s.leases.push(lease("b", 2)));
+        update_state(dir.path(), "s1", LOCK_WAIT, |s| {
+            s.leases.push(lease("b", 2))
+        });
         let resources: Vec<String> = load_state(dir.path(), "s1")
             .leases
             .into_iter()
@@ -1926,5 +2072,153 @@ mod tests {
         assert_eq!(normalize_root("/home/x/repo/"), "/home/x/repo");
         assert!(same_root("C:\\Users\\X\\Repo", "c:/users/x/repo", true));
         assert!(!same_root("/home/x/Repo", "/home/x/repo", false));
+    }
+
+    #[test]
+    fn two_calls_in_a_row_without_an_answer_pause_the_claims() {
+        let r = repos();
+        let state = tempfile::tempdir().unwrap();
+        let fake = Fake {
+            silent: true,
+            ..Fake::default()
+        };
+        let file = r.a.join("other/b.c");
+        for now in [1_000, 1_010, 1_020] {
+            pre(
+                &edit_input("s1", &file),
+                &ctx(state.path(), now, Some(&fake)),
+            );
+        }
+        assert_eq!(*fake.claims.borrow(), 2);
+        let saved = load_state(state.path(), "s1");
+        assert_eq!(saved.no_answer_at, Some(1_010));
+        assert_eq!(saved.relay_failed_at, None);
+        pre(
+            &edit_input("s1", &file),
+            &ctx(state.path(), 1_010 + NO_ANSWER_BACKOFF_SECS, Some(&fake)),
+        );
+        assert_eq!(*fake.claims.borrow(), 3);
+    }
+
+    #[test]
+    fn any_answer_resets_the_count_of_calls_without_one() {
+        let mut state = State::default();
+        state.record_call::<()>(&Err(CallError::NoAnswer), 10);
+        assert_eq!((state.no_answer_streak, state.no_answer_at), (1, None));
+        state.record_call::<()>(&Err(CallError::NoAnswer), 20);
+        assert_eq!((state.no_answer_streak, state.no_answer_at), (2, Some(20)));
+        assert!(state.relay_backed_off(20 + NO_ANSWER_BACKOFF_SECS - 1));
+        assert!(!state.relay_backed_off(20 + NO_ANSWER_BACKOFF_SECS));
+        state.record_call(&Ok(()), 30);
+        assert_eq!(state.relay_health(), (None, 0, None));
+        state.record_call::<()>(&Err(CallError::Unreachable("x".into())), 40);
+        assert!(state.relay_backed_off(40 + RELAY_BACKOFF_SECS - 1));
+    }
+
+    fn held(resource: &str, id: &str) -> HeldLease {
+        HeldLease {
+            lease_id: id.to_string(),
+            ..lease(resource, 5)
+        }
+    }
+
+    fn ids(state: &State) -> Vec<String> {
+        state.leases.iter().map(|l| l.lease_id.clone()).collect()
+    }
+
+    #[test]
+    fn merge_keeps_a_release_that_a_parallel_post_saved() {
+        let mut fresh = State::default();
+        merge_lease(&mut fresh, "r", Some("l1"), Some(held("r", "l1")));
+        assert!(fresh.leases.is_empty());
+    }
+
+    #[test]
+    fn merge_refreshes_the_lease_it_started_with_while_it_is_there() {
+        let mut fresh = State {
+            leases: vec![held("r", "l1"), held("q", "l9")],
+            ..State::default()
+        };
+        let mut ours = held("r", "l1");
+        ours.checked_at = 99;
+        merge_lease(&mut fresh, "r", Some("l1"), Some(ours));
+        assert_eq!(fresh.leases[0].checked_at, 99);
+        assert_eq!(ids(&fresh), vec!["l1", "l9"]);
+    }
+
+    #[test]
+    fn merge_saves_a_new_claim_over_any_entry() {
+        let mut fresh = State {
+            leases: vec![held("r", "other")],
+            ..State::default()
+        };
+        merge_lease(&mut fresh, "r", None, Some(held("r", "l2")));
+        assert_eq!(ids(&fresh), vec!["l2"]);
+        merge_lease(&mut fresh, "r", Some("l1"), Some(held("r", "l3")));
+        assert_eq!(ids(&fresh), vec!["l3"]);
+    }
+
+    #[test]
+    fn merge_drops_only_the_lease_it_started_with() {
+        let mut fresh = State {
+            leases: vec![held("r", "l2")],
+            ..State::default()
+        };
+        merge_lease(&mut fresh, "r", Some("l1"), None);
+        assert_eq!(ids(&fresh), vec!["l2"]);
+        merge_lease(&mut fresh, "r", Some("l2"), None);
+        assert!(fresh.leases.is_empty());
+    }
+
+    #[test]
+    fn a_lock_is_removed_only_by_its_own_taker() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = lock_state(dir.path(), "s1", Duration::ZERO).unwrap();
+        let path = dir.path().join("s1.lock");
+        std::fs::write(&path, "another hook").unwrap();
+        drop(lock);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "another hook");
+    }
+
+    #[test]
+    fn a_young_lock_moved_aside_by_mistake_is_put_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = lock_state(dir.path(), "s1", Duration::ZERO).unwrap();
+        let path = dir.path().join("s1.lock");
+        take_over_stale(&path, "mistaken");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), live.token);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    /// An authority that records whether the state file existed when the
+    /// worker listed the leases.
+    struct Witness {
+        state_file: PathBuf,
+        seen: RefCell<Option<bool>>,
+    }
+
+    impl Authority for Witness {
+        fn claim(&self, _: &str, _: &str, _: &str, _: &str) -> Result<ClaimReply, CallError> {
+            Ok(ClaimReply::Granted)
+        }
+        fn release(&self, _: &str, _: &str) -> Result<(), CallError> {
+            Ok(())
+        }
+        fn list(&self) -> Result<Vec<FleetLease>, CallError> {
+            *self.seen.borrow_mut() = Some(self.state_file.exists());
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn the_end_worker_deletes_the_state_before_it_releases() {
+        let dir = tempfile::tempdir().unwrap();
+        save_state(dir.path(), "s1", &State::default()).unwrap();
+        let witness = Witness {
+            state_file: dir.path().join("s1.json"),
+            seen: RefCell::new(None),
+        };
+        end_worker("s1", &ctx(dir.path(), 1_000, Some(&witness)));
+        assert_eq!(*witness.seen.borrow(), Some(false));
     }
 }

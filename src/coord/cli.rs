@@ -808,6 +808,7 @@ mod fleet {
             payload,
             lease::REQUEST_ATTEMPTS,
             lease::REQUEST_TIMEOUT,
+            &std::sync::atomic::AtomicBool::new(false),
         )
     }
 
@@ -819,6 +820,7 @@ mod fleet {
         payload: serde_json::Value,
         attempts: u32,
         answer_timeout: std::time::Duration,
+        sent: &std::sync::atomic::AtomicBool,
     ) -> io::Result<serde_json::Value> {
         let cfg = crate::config::Config::load();
         let authority = cfg
@@ -849,8 +851,16 @@ mod fleet {
             );
             return Ok(lease::handle(&conn, msg_type, &payload, me.as_str(), &live));
         }
-        lease::request_with(&authority, &me, msg_type, payload, attempts, answer_timeout)
-            .map_err(io::Error::other)
+        lease::request_with(
+            &authority,
+            &me,
+            msg_type,
+            payload,
+            attempts,
+            answer_timeout,
+            sent,
+        )
+        .map_err(io::Error::other)
     }
 
     #[cfg(feature = "relay")]
