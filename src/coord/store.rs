@@ -782,33 +782,27 @@ pub fn validate_resource(kind: &str, value: &str) -> Result<(), String> {
 /// Check if two path patterns overlap.
 /// A glob like `src/**` overlaps with `src/app.rs`.
 /// A specific path `src/app.rs` overlaps with `src/**` or `src/app.rs`.
+/// A folder holds a path only at a `/`, so `sdk/` does not overlap `sdk2/`.
 fn paths_overlap(existing: &str, requested: &str) -> bool {
-    // Exact match
-    if existing == requested {
-        return true;
-    }
-    // Match-all glob overlaps with everything
-    if existing == "**" || requested == "**" {
-        return true;
-    }
-    // Glob: existing is a prefix pattern (ends with ** or /*)
-    let existing_dir = existing
-        .trim_end_matches("**")
-        .trim_end_matches('*')
-        .trim_end_matches('/');
-    let requested_dir = requested
-        .trim_end_matches("**")
-        .trim_end_matches('*')
-        .trim_end_matches('/');
+    existing == requested || path_covers(existing, requested) || path_covers(requested, existing)
+}
 
-    // One is a prefix of the other (directory containment)
-    if !existing_dir.is_empty() && requested.starts_with(existing_dir) {
+/// Whether the pattern `outer` covers `path`. A pattern that ends in a `*`
+/// right after a name, such as `src*`, matches by name prefix. Every other
+/// pattern is a folder: `src`, `src/`, `src/*` and `src/**` all hold `src`
+/// and everything under `src/`.
+fn path_covers(outer: &str, path: &str) -> bool {
+    let base = outer.trim_end_matches('*');
+    if base.len() < outer.len() && !base.is_empty() && !base.ends_with('/') {
+        return path.starts_with(base);
+    }
+    let dir = base.trim_end_matches('/');
+    if dir.is_empty() {
         return true;
     }
-    if !requested_dir.is_empty() && existing.starts_with(requested_dir) {
-        return true;
-    }
-    false
+    let path = path.trim_end_matches('*').trim_end_matches('/');
+    path.strip_prefix(dir)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 pub fn release_lease(conn: &Connection, lease_id: &str) -> Result<bool, String> {
@@ -2410,6 +2404,48 @@ mod tests {
     fn paths_overlap_disjoint() {
         assert!(!paths_overlap("tests/**", "src/app.rs"));
         assert!(!paths_overlap("src/app.rs", "tests/test.rs"));
+    }
+
+    #[test]
+    fn paths_overlap_equal_paths() {
+        assert!(paths_overlap("sdk/", "sdk/"));
+        assert!(paths_overlap("github.com/o/r/sdk/", "github.com/o/r/sdk/"));
+    }
+
+    #[test]
+    fn paths_overlap_parent_and_child_in_both_orders() {
+        assert!(paths_overlap("sdk/", "sdk/x/"));
+        assert!(paths_overlap("sdk/x/", "sdk/"));
+        assert!(paths_overlap("sdk", "sdk/x.h"));
+        assert!(paths_overlap("sdk/x.h", "sdk"));
+    }
+
+    #[test]
+    fn paths_overlap_not_for_a_sibling_with_a_shared_name_prefix() {
+        assert!(!paths_overlap("sdk/", "sdk2/"));
+        assert!(!paths_overlap("sdk2/", "sdk/"));
+        assert!(!paths_overlap("sdk", "sdk2/a.h"));
+        assert!(!paths_overlap("src/app", "src/app.rs"));
+        assert!(!paths_overlap("src/**", "src2/a.rs"));
+        assert!(!paths_overlap(
+            "github.com/o/r/sdk/",
+            "github.com/o/r/sdk2/"
+        ));
+    }
+
+    #[test]
+    fn paths_overlap_ignores_a_trailing_slash() {
+        assert!(paths_overlap("sdk", "sdk/"));
+        assert!(paths_overlap("sdk/", "sdk"));
+        assert!(paths_overlap("sdk//", "sdk"));
+        assert!(paths_overlap("sdk/", "sdk/**"));
+    }
+
+    #[test]
+    fn paths_overlap_a_name_glob_matches_by_prefix() {
+        assert!(paths_overlap("src*", "src2/a.rs"));
+        assert!(paths_overlap("src/app*", "src/app.rs"));
+        assert!(!paths_overlap("src/app*", "src/lib.rs"));
     }
 
     #[test]
