@@ -57,12 +57,9 @@ pub struct WorkerTask {
 /// the reap, a killed session stays a zombie, which `kill(pid, 0)` and every
 /// liveness check built on it report as alive.
 fn stop_session(child: &mut Child) {
-    #[cfg(unix)]
-    // SAFETY: plain syscall; a negative pid names the process group the
-    // session was started in (`process_group(0)` makes its pgid its pid).
-    unsafe {
-        libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
-    }
+    // On Unix the session was started with `process_group(0)`, so its pgid
+    // is its pid and this stops the whole group.
+    claudectl_core::sys::kill_tree(child.id());
     let _ = child.kill();
     let _ = child.wait();
 }
@@ -109,9 +106,7 @@ fn run_verifiers(dir: &std::path::Path, commands: &[String]) -> Vec<RemoteVerdic
 }
 
 fn run_one(dir: &std::path::Path, command: &str) -> Result<(i32, String), String> {
-    let mut child = Command::new("/bin/sh")
-        .arg("-c")
-        .arg(command)
+    let mut child = claudectl_core::sys::shell_command(command)
         .current_dir(dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -625,6 +620,8 @@ mod tests {
 
     /// #571: a supervised task's verifiers run in order in its worktree and
     /// stop at the first failure, as they do locally; its output tail travels.
+    // The verifiers are POSIX shell syntax.
+    #[cfg(unix)]
     #[test]
     fn supervised_verifiers_run_in_order_and_stop_at_the_first_failure() {
         let dir = std::env::temp_dir();

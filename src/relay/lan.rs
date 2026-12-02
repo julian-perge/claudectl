@@ -272,6 +272,14 @@ pub fn start_announcer(
 /// alone is enough for multiple binds, on macOS/BSD the pair is the portable
 /// incantation. `libc` is already a dependency and already used this way
 /// (`bus/roles.rs`, `relay/agent.rs`, `core/process.rs`), so this adds no crate.
+/// Windows has no `SO_REUSEPORT`, and its `SO_REUSEADDR` alone lets several
+/// sockets bind one port. `sys::bind_udp_reusable` sets it.
+#[cfg(windows)]
+fn bind_shared(port: u16) -> std::io::Result<UdpSocket> {
+    claudectl_core::sys::bind_udp_reusable(port)
+}
+
+#[cfg(unix)]
 fn bind_shared(port: u16) -> std::io::Result<UdpSocket> {
     use std::os::fd::FromRawFd;
 
@@ -944,6 +952,32 @@ mod tests {
         let second = bind_shared(port).expect("a second reader must be able to bind");
         assert_eq!(first.local_addr().unwrap().port(), port);
         assert_eq!(second.local_addr().unwrap().port(), port);
+    }
+
+    /// On Windows, unlike Linux, every socket that shares the port gets its
+    /// own copy of a broadcast, so `relay discover` sees the announcements
+    /// while `relay serve` holds the port.
+    #[cfg(windows)]
+    #[test]
+    fn both_readers_on_windows_get_each_broadcast() {
+        let port = 47_655;
+        let Ok(first) = bind_shared(port) else {
+            return;
+        };
+        let second = bind_shared(port).unwrap();
+        for s in [&first, &second] {
+            s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        }
+        let sender = UdpSocket::bind("0.0.0.0:0").unwrap();
+        sender.set_broadcast(true).unwrap();
+        sender.send_to(b"hello", ("255.255.255.255", port)).unwrap();
+        let mut buf = [0u8; 16];
+        for s in [&first, &second] {
+            let (n, _) = s
+                .recv_from(&mut buf)
+                .expect("each reader gets the broadcast");
+            assert_eq!(&buf[..n], b"hello");
+        }
     }
 
     #[test]

@@ -79,7 +79,7 @@ src/                   # the binary
 ## Key Design Decisions
 
 - **Minimal dependencies** — 7 runtime crates. Binary must stay under 1MB, startup under 50ms.
-- **Native `ps`** over `sysinfo` crate to keep binary small.
+- **Native `ps`** over `sysinfo` crate to keep binary small. **Exception:** Windows has no `ps`, so `claudectl-core/src/sys.rs` uses sysinfo there (a Windows-only dependency).
 - **Multi-signal status inference** — combines CPU usage, JSONL events, and timestamps (not just one signal).
 - **Incremental JSONL parsing** — tracks file offsets, never rereads full files.
 - **No async runtime** — synchronous with polling. Keeps complexity low.

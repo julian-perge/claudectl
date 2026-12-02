@@ -85,7 +85,7 @@ pub fn route(
     let canon_targets: Vec<PathBuf> = targets.iter().map(|t| canon(t)).collect();
     let target_strs: Vec<String> = canon_targets
         .iter()
-        .map(|t| t.to_string_lossy().into_owned())
+        .map(|t| claudectl_core::paths::slashes(&t.to_string_lossy()))
         .collect();
 
     // Owners: every target covered, longest selector wins.
@@ -174,8 +174,8 @@ fn relative(cwd: &Path, path: &Path) -> String {
     let p = normalize_lexically(path);
     match p.strip_prefix(&cwd_n) {
         Ok(rel) if rel.as_os_str().is_empty() => ".".to_string(),
-        Ok(rel) => rel.to_string_lossy().into_owned(),
-        Err(_) => p.to_string_lossy().into_owned(),
+        Ok(rel) => claudectl_core::paths::slashes(&rel.to_string_lossy()),
+        Err(_) => claudectl_core::paths::slashes(&p.to_string_lossy()),
     }
 }
 
@@ -340,6 +340,8 @@ mod tests {
     /// The roster is canonical (git's toplevel, resolved selectors); the
     /// task's paths are whatever the submitter typed. `canon` brings them
     /// together, for coverage and for the focus tiebreak alike.
+    // The fixture rewrites Unix path strings.
+    #[cfg(unix)]
     #[test]
     fn the_tasks_paths_are_canonicalized_before_they_are_compared() {
         fn private(p: &Path) -> PathBuf {

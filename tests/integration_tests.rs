@@ -563,6 +563,7 @@ fn make_session_with_jsonl(content: &str) -> (ClaudeSession, tempfile::NamedTemp
     (s, file)
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 fn make_session_with_paths(
     cwd: String,
     session_id: String,
@@ -579,6 +580,7 @@ fn make_session_with_paths(
     s
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 fn write_jsonl(path: &std::path::Path, content: &str) {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).unwrap();
@@ -586,6 +588,7 @@ fn write_jsonl(path: &std::path::Path, content: &str) {
     std::fs::write(path, content).unwrap();
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 fn expected_cost(model: &str, input_tokens: u64, output_tokens: u64) -> f64 {
     let profile = models::resolve(model).profile;
     (input_tokens as f64 / 1_000_000.0) * profile.input_per_m
@@ -832,6 +835,7 @@ fn jsonl_no_path() {
     assert_eq!(s.total_input_tokens, 0);
 }
 
+#[cfg(unix)]
 #[test]
 fn jsonl_rolls_up_subagent_tokens_and_cost() {
     let temp = tempfile::tempdir().unwrap();
@@ -880,6 +884,7 @@ fn jsonl_rolls_up_subagent_tokens_and_cost() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn subagent_rollup_persists_after_task_file_disappears() {
     let temp = tempfile::tempdir().unwrap();
@@ -1808,9 +1813,12 @@ fn reaper_test_failure_respects_fanout_window() {
 // script that emits a scripted JSON response, runs `brain-gate.sh` with a
 // hook payload on stdin, and asserts on the resulting envelope.
 
+#[cfg(unix)]
 use std::path::Path;
+#[cfg(unix)]
 use std::process::{Command, Stdio};
 
+#[cfg(unix)]
 fn hook_script_path() -> std::path::PathBuf {
     // CARGO_MANIFEST_DIR points at the crate root regardless of where `cargo
     // test` was invoked from.
@@ -1822,6 +1830,7 @@ fn hook_script_path() -> std::path::PathBuf {
 /// Drop a stub `claudectl` executable into `dir/bin/`. The stub prints
 /// `stdout_body` verbatim (one line). Returns the bin/ directory to prepend
 /// onto PATH.
+#[cfg(unix)]
 fn install_stub_claudectl(dir: &Path, stdout_body: &str) -> std::path::PathBuf {
     let bin = dir.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
@@ -1836,6 +1845,7 @@ fn install_stub_claudectl(dir: &Path, stdout_body: &str) -> std::path::PathBuf {
 }
 
 /// Run brain-gate.sh with the given stdin payload, returning (stdout, status).
+#[cfg(unix)]
 fn run_brain_gate(
     home: &Path,
     stub_bin: Option<&Path>,
@@ -1875,6 +1885,7 @@ fn run_brain_gate(
     )
 }
 
+#[cfg(unix)]
 #[test]
 fn brain_gate_deny_emits_continue_on_block_envelope() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1923,6 +1934,7 @@ fn brain_gate_deny_emits_continue_on_block_envelope() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn brain_gate_confident_approve_uses_legacy_envelope_only() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1944,6 +1956,7 @@ fn brain_gate_confident_approve_uses_legacy_envelope_only() {
     assert!(v.get("hookSpecificOutput").is_none(), "stdout: {stdout}");
 }
 
+#[cfg(unix)]
 #[test]
 fn brain_gate_below_threshold_emits_advisory_additional_context() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1974,6 +1987,7 @@ fn brain_gate_below_threshold_emits_advisory_additional_context() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn brain_gate_off_mode_produces_no_output() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1998,6 +2012,7 @@ fn brain_gate_off_mode_produces_no_output() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn brain_gate_missing_claudectl_falls_through_silently() {
     let tmp = tempfile::tempdir().unwrap();
@@ -2014,6 +2029,7 @@ fn brain_gate_missing_claudectl_falls_through_silently() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn brain_gate_deny_preserves_special_chars_in_reasoning() {
     // Brain returns reasoning that includes characters that would have broken

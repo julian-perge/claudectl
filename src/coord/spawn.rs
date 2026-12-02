@@ -63,11 +63,9 @@ pub fn err_path(attempt_id: &str) -> PathBuf {
 /// A random v4 UUID, for `claude --session-id`, without a crate for it.
 pub fn new_session_id() -> String {
     let mut b = [0u8; 16];
-    let filled = std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut b))
-        .is_ok();
+    let filled = claudectl_core::sys::fill_random(&mut b).is_ok();
     if !filled {
-        // No /dev/urandom: time and pid are enough for uniqueness here.
+        // No OS random source: time and pid are enough for uniqueness here.
         let t = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -120,6 +118,54 @@ pub fn spawn_detached(
     if let Some(dir) = out.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
     }
+    #[cfg(windows)]
+    {
+        spawn_detached_windows(program, args, workdir, out, err)
+    }
+    #[cfg(not(windows))]
+    {
+        spawn_detached_sh(program, args, workdir, out, err)
+    }
+}
+
+/// Windows has no `sh` and no zombies: a child that nobody waits on is
+/// cleaned up by the OS when it exits. It starts in its own process group and
+/// without a console window, so it outlives this process and shows nothing.
+#[cfg(windows)]
+fn spawn_detached_windows(
+    program: &Path,
+    args: &[String],
+    workdir: &Path,
+    out: &Path,
+    err: &Path,
+) -> Result<u32, String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let stdout =
+        std::fs::File::create(out).map_err(|e| format!("create {}: {e}", out.display()))?;
+    let stderr =
+        std::fs::File::create(err).map_err(|e| format!("create {}: {e}", err.display()))?;
+    let child = Command::new(program)
+        .args(args)
+        .current_dir(workdir)
+        .stdin(std::process::Stdio::null())
+        .stdout(stdout)
+        .stderr(stderr)
+        .creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| format!("spawn in {}: {e}", workdir.display()))?;
+    Ok(child.id())
+}
+
+#[cfg(not(windows))]
+fn spawn_detached_sh(
+    program: &Path,
+    args: &[String],
+    workdir: &Path,
+    out: &Path,
+    err: &Path,
+) -> Result<u32, String> {
     // `sh` backgrounds the command and exits; the command is reparented and
     // reaped by the system, never left a zombie of this process.
     let script = r#"out="$1"; err="$2"; shift 2; "$@" </dev/null >"$out" 2>"$err" & echo $!"#;
@@ -213,7 +259,7 @@ pub fn parse_result(text: &str) -> Option<RunResult> {
 }
 
 pub fn pid_alive(pid: u32) -> bool {
-    pid != 0 && unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+    claudectl_core::sys::pid_alive(pid)
 }
 
 /// How an attempt looks right now. The result file is checked before the
@@ -589,9 +635,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("cctl-spawn-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        let (shell, flag) = ("/bin/sh", "-c");
+        #[cfg(windows)]
+        let (shell, flag) = ("cmd", "/C");
         let pid = spawn_detached(
-            Path::new("/bin/sh"),
-            &["-c".into(), "echo hello".into()],
+            Path::new(shell),
+            &[flag.into(), "echo hello".into()],
             &dir,
             &dir.join("o"),
             &dir.join("e"),

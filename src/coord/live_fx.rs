@@ -25,11 +25,10 @@ impl crate::coord::verify::VerifierBackend for Verifiers {
         command: &str,
         timeout: std::time::Duration,
     ) -> Result<crate::coord::verify::ShellResult, String> {
-        // /bin/sh -c so users can pipe / chain / quote naturally.
-        // Inheriting env mirrors what the user would see running by hand.
-        let mut child = std::process::Command::new("/bin/sh")
-            .arg("-c")
-            .arg(command)
+        // The platform shell (`sh -c`, or `cmd /C` on Windows) so users can
+        // pipe / chain / quote naturally. Inheriting env mirrors what the
+        // user would see running by hand.
+        let mut child = claudectl_core::sys::shell_command(command)
             .current_dir(cwd)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
@@ -372,6 +371,8 @@ mod tests {
 
     /// A verifier that prints more than a pipe buffer used to deadlock: it
     /// blocked on write while the runner waited for it to exit.
+    // The verifier is POSIX shell syntax.
+    #[cfg(unix)]
     #[test]
     fn a_verifier_that_prints_a_megabyte_finishes() {
         let r = Verifiers

@@ -421,7 +421,7 @@ impl App {
                                     .map(|s| s.display_name())
                             })
                             .collect();
-                        let short = file.rsplit('/').next().unwrap_or(file);
+                        let short = file.rsplit(['/', '\\']).next().unwrap_or(file);
                         self.status_msg =
                             format!("FILE CONFLICT: {} edited by {}", short, names.join(", "));
                         self.notify_user(
@@ -579,7 +579,7 @@ impl App {
                         .runtime
                         .actions
                         .log_observation(observation_from(session, "conflict_deny"));
-                    let short = file.rsplit('/').next().unwrap_or(&file);
+                    let short = file.rsplit(['/', '\\']).next().unwrap_or(&file);
                     let msg = format!("File {short} is being edited by {other}");
                     match self.runtime.actions.inject_text(&session.session_id, &msg) {
                         Ok(()) => {

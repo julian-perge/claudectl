@@ -23,5 +23,11 @@ crossterm = "0.28"
 # may move with it and we can drop this dep.
 ratatui = "0.29"
 
+# Windows has no `ps`, so process listing goes through sysinfo there. Unix
+# builds do not pull it in and keep using `ps`.
+[target.'cfg(windows)'.dependencies]
+sysinfo = { version = "0.37", default-features = false, features = ["system"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
+
 [dev-dependencies]
 tempfile = "3"

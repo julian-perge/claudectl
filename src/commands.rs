@@ -870,12 +870,7 @@ fn find_session_for_process(
 }
 
 fn parent_pid(pid: u32) -> Option<u32> {
-    let out = std::process::Command::new("ps")
-        .args(["-o", "ppid=", "-p", &pid.to_string()])
-        .env_clear()
-        .output()
-        .ok()?;
-    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+    claudectl_core::sys::parent_of(pid)
 }
 
 pub(crate) fn print_json(demo: bool, filters: &ViewFilters) -> io::Result<()> {

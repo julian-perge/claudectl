@@ -8,9 +8,7 @@ fn sessions_dir() -> PathBuf {
 }
 
 fn dirs_home() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp"))
+    crate::sys::home_dir().unwrap_or_else(|| PathBuf::from("/tmp"))
 }
 
 pub fn projects_dir() -> PathBuf {
@@ -226,12 +224,46 @@ fn find_latest_jsonl(dir: &PathBuf) -> Option<PathBuf> {
     best.map(|(p, _)| p)
 }
 
+/// Where Claude Code keeps subagent task files: `/tmp/claude-<uid>` on Unix.
+/// On Windows there is no uid, and Claude Code uses `claude` under the user's
+/// temp directory instead.
+fn subagent_tmp_base() -> PathBuf {
+    #[cfg(unix)]
+    {
+        let uid = unsafe { libc::getuid() };
+        PathBuf::from(format!("/tmp/claude-{uid}"))
+    }
+    #[cfg(windows)]
+    {
+        std::env::temp_dir().join("claude")
+    }
+}
+
+/// A session's subagent `tasks` directory under `base`. On Unix the project
+/// folder is the session's slug. On Windows Claude Code names it with a
+/// short hash instead (`%TEMP%\claude\<hash>\<sessionId>\tasks`), so the
+/// session id, which is unique, is looked up under every project folder.
+fn subagent_tasks_dir(base: &std::path::Path, session: &ClaudeSession) -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        let slug = cwd_to_slug(&session.cwd);
+        Some(base.join(slug).join(&session.session_id).join("tasks"))
+    }
+    #[cfg(windows)]
+    {
+        fs::read_dir(base)
+            .ok()?
+            .flatten()
+            .map(|e| e.path().join(&session.session_id).join("tasks"))
+            .find(|p| p.is_dir())
+    }
+}
+
 /// Feature #29: Scan for subagent task .jsonl files.
 /// Claude Code spawns sub-agents whose files live in:
 ///   /tmp/claude-{uid}/{project_slug}/{sessionId}/tasks/
 pub fn scan_subagents(sessions: &mut [ClaudeSession]) {
-    let uid = unsafe { libc::getuid() };
-    let tmp_base = PathBuf::from(format!("/tmp/claude-{uid}"));
+    let tmp_base = subagent_tmp_base();
 
     if !tmp_base.exists() {
         for session in sessions.iter_mut() {
@@ -249,8 +281,11 @@ pub fn scan_subagents(sessions: &mut [ClaudeSession]) {
             session.active_subagent_jsonl_paths.clear();
             continue;
         }
-        let slug = cwd_to_slug(&session.cwd);
-        let tasks_dir = tmp_base.join(&slug).join(&session.session_id).join("tasks");
+        let Some(tasks_dir) = subagent_tasks_dir(&tmp_base, session) else {
+            session.active_subagent_count = 0;
+            session.active_subagent_jsonl_paths.clear();
+            continue;
+        };
 
         if !tasks_dir.exists() {
             session.active_subagent_count = 0;
@@ -328,7 +363,11 @@ pub fn resolve_worktree_ids(sessions: &mut [ClaudeSession]) {
 /// none of the remaining 20 differ only in punctuation — those record a
 /// genuinely different path (a session that moved between a repo root and a
 /// worktree), which no mapping can account for.
-const SLUG_SEPARATORS: [char; 4] = ['/', '.', '_', '+'];
+///
+/// On Windows Claude Code also replaces `\` and the drive's `:`, so
+/// `C:\Users\me\code` is kept in `C--Users-me-code`. Neither character
+/// appears in a normal Unix path, so one set serves both platforms.
+const SLUG_SEPARATORS: [char; 6] = ['/', '.', '_', '+', '\\', ':'];
 
 /// The project directory Claude Code keeps a session's transcript in, for a
 /// session whose working directory is `cwd`.
@@ -341,7 +380,7 @@ pub fn project_dir_for(cwd: &str) -> PathBuf {
 }
 
 fn cwd_to_slug(cwd: &str) -> String {
-    let trimmed = cwd.trim_end_matches('/');
+    let trimmed = cwd.trim_end_matches(['/', '\\']);
     if trimmed.is_empty() {
         return "-".to_string();
     }
@@ -401,7 +440,7 @@ fn cleanup_stale_sessions(dir: &std::path::Path) {
 }
 
 fn pid_alive(pid: u32) -> bool {
-    unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+    crate::sys::pid_alive(pid)
 }
 
 /// Whether a discovered session is running right now.
@@ -495,6 +534,12 @@ mod tests {
     #[test]
     fn slug_single_component() {
         assert_eq!(cwd_to_slug("/tmp"), "-tmp");
+    }
+
+    #[test]
+    fn a_windows_path_slug_replaces_the_drive_colon_and_backslashes() {
+        assert_eq!(cwd_to_slug(r"C:\Users\me\code"), "C--Users-me-code");
+        assert_eq!(cwd_to_slug(r"C:\Users\me\code\"), "C--Users-me-code");
     }
 
     // The cases below come from paths that actually occur on a developer

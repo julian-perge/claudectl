@@ -102,7 +102,7 @@ pub fn repo_root(cwd: &Path) -> Result<PathBuf, String> {
 }
 
 fn same_dir(a: &Path, b: &Path) -> bool {
-    match (a.canonicalize(), b.canonicalize()) {
+    match (crate::paths::canonicalize(a), crate::paths::canonicalize(b)) {
         (Ok(x), Ok(y)) => x == y,
         _ => false,
     }

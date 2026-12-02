@@ -516,7 +516,7 @@ fn check_repetition(session: &ClaudeSession, t: &HealthThresholds) -> Option<Hea
             .max_by_key(|(_, v)| *v)
             .map(|(k, _)| {
                 // Show just filename
-                k.rsplit('/').next().unwrap_or(k)
+                k.rsplit(['/', '\\']).next().unwrap_or(k)
             })
             .unwrap_or("?");
         Some(HealthCheck {

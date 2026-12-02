@@ -351,6 +351,7 @@ fn absolute_cwd(cwd: &str, base: &std::path::Path) -> io::Result<String> {
     };
     joined
         .canonicalize()
+        .map(claudectl_core::paths::strip_verbatim)
         .map(|c| c.to_string_lossy().into_owned())
         .map_err(|e| io::Error::other(format!("cwd '{cwd}': {e}")))
 }
@@ -940,7 +941,10 @@ fn validate_paths(paths: &[String]) -> Result<(), String> {
         if p.trim().is_empty() {
             return Err("paths: an empty path".into());
         }
-        if std::path::Path::new(p).is_absolute() {
+        // `has_root` also catches `/etc` on Windows, which is not absolute
+        // there (it has no drive) but still names a place outside the cwd.
+        let path = std::path::Path::new(p);
+        if path.is_absolute() || path.has_root() {
             return Err(format!("paths: `{p}` is absolute; give it relative to cwd"));
         }
         let norm = claudectl_core::paths::normalize_lexically(std::path::Path::new(p));
@@ -1207,7 +1211,12 @@ run = "test \"$(cat ONE.txt)\" = one"
     fn a_relative_cwd_is_resolved_against_the_tasks_file() {
         let base = std::env::temp_dir();
         let got = absolute_cwd(".", &base).unwrap();
-        assert_eq!(got, base.canonicalize().unwrap().to_string_lossy());
+        assert_eq!(
+            got,
+            claudectl_core::paths::canonicalize(&base)
+                .unwrap()
+                .to_string_lossy()
+        );
         assert!(absolute_cwd("/definitely/not/here", &base).is_err());
     }
 

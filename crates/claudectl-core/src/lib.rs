@@ -35,6 +35,7 @@ pub mod rules;
 pub mod runtime;
 pub mod session;
 pub mod skills;
+pub mod sys;
 pub mod terminals;
 pub mod theme;
 pub mod transcript;

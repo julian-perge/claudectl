@@ -369,11 +369,7 @@ impl SessionRecorder {
         let gif = self.final_path.clone();
 
         // Check if agg exists before spawning
-        let has_agg = std::process::Command::new("which")
-            .arg("agg")
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false);
+        let has_agg = claudectl_core::sys::which("agg").is_some();
 
         if !has_agg {
             let fallback = self.final_path.with_extension("cast");
@@ -581,7 +577,7 @@ fn extract_diff(tool: &str, input: Option<&serde_json::Value>) -> Option<String>
 }
 
 fn shorten_path(path: &str) -> String {
-    let parts: Vec<&str> = path.rsplit('/').take(2).collect();
+    let parts: Vec<&str> = path.rsplit(['/', '\\']).take(2).collect();
     match parts.len() {
         2 => format!("{}/{}", parts[1], parts[0]),
         1 => parts[0].to_string(),

@@ -48,7 +48,8 @@ src/                   # the binary crate `claudectl`
 - `session.rs` — Session data structures and formatting
 - `discovery.rs` — Scans `~/.claude/sessions/*.json` and resolves JSONL paths
 - `monitor.rs` — Parses JSONL conversation logs for tokens, cost, status events
-- `process.rs` — Process introspection via native `ps` (not sysinfo crate)
+- `process.rs` — Process introspection via native `ps` (not sysinfo crate) on Unix
+- `sys.rs` — The Unix/Windows split for processes and the OS: pid liveness, parent pid, kill, process listing (sysinfo on Windows only), home dir, `PATHEXT` lookup, platform shell (`sh -c` / `cmd /C`), random bytes, disk, memory and CPU probes, a reusable UDP bind, and reading another process's environment. New platform-specific code goes here
 - `history.rs` — Session history persistence and cost analytics
 - `fleet.rs` — Cluster session view: the `~/.claudectl/relay/fleet.json` snapshot `relay serve` publishes (atomic write, staleness gates) plus a side-effect-free local session collector for advertising to peers
 - `focus.rs` — Where in its worktree a session is working (#596): the deepest directory holding a strict majority of its recent edit-tool targets (`transcript::EDIT_TOOLS`), from a capped, bounded-growth tail of the transcript. Deterministic, no LLM. The bus routes by it (`roles::owner_of_path`, `publish(addressed_to_path)`, `bus route`)
@@ -60,7 +61,7 @@ src/                   # the binary crate `claudectl`
 - `theme.rs` — Color theming (dark/light/monochrome, respects NO_COLOR)
 - `logger.rs` — Structured diagnostic logging
 - `helpers.rs` — Shared utilities (webhook, notification, kill_process, aggregate session)
-- `headroom.rs` — This machine's room for another task (#571): free memory, load per core, free disk, via `vm_stat`/`sysctl`/`df` or `/proc`. Pure parsers; a failed probe leaves its field `None`, which placement never treats as plenty
+- `headroom.rs` — This machine's room for another task (#571): free memory, load per core, free disk, via `vm_stat`/`sysctl`/`df` or `/proc`, or `sys.rs` on Windows, where the CPU busy fraction stands in for the load average. Pure parsers; a failed probe leaves its field `None`, which placement never treats as plenty
 - `hooks.rs` — Event hook system (shell commands fired on session events)
 - `launch.rs` — Launch and resume Claude Code sessions from the TUI or CLI
 - `skills.rs` — Skill registry + claude-plugin metadata
@@ -194,7 +195,7 @@ Coord schema is gated on `PRAGMA user_version` (`EXPECTED_COORD_SCHEMA_VERSION =
 ## Key Design Decisions
 
 - **Minimal dependencies** — 7 runtime crates in the sync core. Startup under 50ms. **Exception:** the `bus` feature pulls rmcp + Tokio + schemars (every available MCP SDK is async) and is in the default feature set since the supervisor RFC (#342) — `cargo install` and `brew install` produce the same ~6 MB binary. The minimal sync-only build path (`--no-default-features --features hive`) remains CI-tested as the lower bound.
-- **Native `ps`** over `sysinfo` crate to keep binary small.
+- **Native `ps`** over `sysinfo` crate to keep binary small. **Exception:** Windows has no `ps`, so `sys.rs` uses sysinfo there. It is a Windows-only dependency, so Unix binaries do not change.
 - **Multi-signal status inference** — combines CPU usage, JSONL events, and timestamps (not just one signal).
 - **Incremental JSONL parsing** — tracks file offsets, never rereads full files.
 - **No async runtime** — synchronous with polling. Keeps complexity low. **Exception:** the two MCP servers — `src/bus/mcp.rs` under `claudectl bus stdio` and `src/query/mcp.rs` under `claudectl query stdio` — each build their own current-thread Tokio runtime inside their `run_stdio`. Tokio carries no `rt-multi-thread`, so a multi-thread runtime would not compile; the TUI and every other code path remain sync.
