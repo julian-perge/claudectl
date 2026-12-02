@@ -209,8 +209,10 @@ pub enum CoordCommand {
     /// on stdin, prints advice at most, and always exits 0
     #[command(hide = true)]
     LeaseHook {
-        /// pre, post or end
+        /// pre, post, end or end-worker
         event: String,
+        /// The session, for end-worker
+        session: Option<String>,
     },
 
     /// Delete old events, resolved blockers, expired leases
@@ -307,8 +309,8 @@ pub fn dispatch_command(command: &CoordCommand, json_mode: bool) -> io::Result<(
         CoordCommand::Metrics { since } => cmd_metrics(since.as_deref(), json_mode),
         CoordCommand::Eval => cmd_eval(json_mode),
         CoordCommand::Prune { days } => cmd_prune(*days, json_mode),
-        CoordCommand::LeaseHook { event } => {
-            super::lease_hook::run(event);
+        CoordCommand::LeaseHook { event, session } => {
+            super::lease_hook::run(event, session.as_deref());
             Ok(())
         }
     }

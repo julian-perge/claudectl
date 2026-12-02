@@ -39,6 +39,11 @@ pub const OWNER_SEP: char = '@';
 /// How long a requester waits for one answer before retrying.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// The start of the error a request returns when it was sent and no answer
+/// came. A caller can tell this from a failed connection, which means the
+/// authority cannot be reached.
+pub const NO_ANSWER: &str = "no answer from lease authority";
+
 /// How many times a requester sends one request before giving up. A retry is
 /// safe: a claim names its lease id, so a repeat is recognised.
 pub const REQUEST_ATTEMPTS: u32 = 3;
@@ -480,7 +485,7 @@ pub fn request_with(
             match await_result(&registry, &request_id, answer_timeout) {
                 Some(reply) => return Ok(reply),
                 None => {
-                    last_err = format!("no answer from lease authority '{authority}'");
+                    last_err = format!("{NO_ANSWER} '{authority}'");
                     break; // retry from the first address
                 }
             }

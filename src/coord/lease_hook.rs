@@ -13,7 +13,10 @@
 //!   successful `git push`, it releases the leases on folders whose changes are
 //!   all on the upstream branch. It releases a lease whose folder the session
 //!   has not edited for 30 minutes.
-//! - `end` (SessionEnd): releases every fleet lease the session holds.
+//! - `end` (SessionEnd): starts `end-worker` as a detached process and returns
+//!   at once, because Claude Code gives SessionEnd hooks 1.5 s in total and a
+//!   plugin hook cannot raise that. The worker releases every fleet lease the
+//!   authority lists for the session, and then deletes the session's state.
 //!
 //! The hook only advises. It never blocks a tool call, prints nothing on any
 //! error, and the caller always exits 0.
@@ -48,9 +51,20 @@ pub const IDLE_RELEASE_SECS: u64 = 1800;
 /// A held lease is claimed again with its own id after this many seconds, to
 /// find out that it expired. It is shorter than the default 300 s TTL.
 const RECHECK_SECS: u64 = 240;
-/// After the authority did not answer, the hook does not ask it again for
+/// After the hook could not reach the authority, it does not ask it again for
 /// this long, so that every edit does not wait for a dead relay.
 const RELAY_BACKOFF_SECS: u64 = 120;
+/// The most one authority call may take, connection included.
+pub const CALL_BUDGET: Duration = Duration::from_secs(5);
+/// Each event's time limit. `pre` stays under its 10 s hook timeout, `post`
+/// under its 15 s.
+const PRE_BUDGET: Duration = Duration::from_secs(8);
+const POST_BUDGET: Duration = Duration::from_secs(12);
+const END_WORKER_BUDGET: Duration = Duration::from_secs(60);
+/// How long a hook waits for another hook of its session to finish with the
+/// state file, and when it takes over a lock file that a killed hook left.
+const LOCK_WAIT: Duration = Duration::from_secs(2);
+const LOCK_STALE: Duration = Duration::from_secs(20);
 
 const EDIT_TOOLS: &[&str] = &["Write", "Edit", "NotebookEdit"];
 
@@ -82,8 +96,21 @@ pub struct FleetLease {
     pub resource: String,
 }
 
-/// The fleet lease calls the hook makes. Tests use a fake. `Err` means that
-/// no answer came, so the hook does not know whether the request took effect.
+/// Why an authority call has no answer. In both cases the hook does not know
+/// whether the request took effect. Only the relay builds one, and the tests'
+/// fake.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(not(feature = "relay"), allow(dead_code))]
+pub enum CallError {
+    /// The authority could not be reached, or no authority is set up.
+    Unreachable(String),
+    /// The request was sent and no answer came. The authority keeps one reply
+    /// handle per peer, so another request from this machine can take the
+    /// answer. This does not mean that the relay is down.
+    NoAnswer,
+}
+
+/// The fleet lease calls the hook makes. Tests use a fake.
 pub trait Authority {
     fn claim(
         &self,
@@ -91,10 +118,10 @@ pub trait Authority {
         session: &str,
         resource: &str,
         reason: &str,
-    ) -> Result<ClaimReply, String>;
+    ) -> Result<ClaimReply, CallError>;
     /// `Ok` when the lease is released or was already gone.
-    fn release(&self, lease_id: &str, session: &str) -> Result<(), String>;
-    fn list(&self) -> Result<Vec<FleetLease>, String>;
+    fn release(&self, lease_id: &str, session: &str) -> Result<(), CallError>;
+    fn list(&self) -> Result<Vec<FleetLease>, CallError>;
 }
 
 // ── State ───────────────────────────────────────────────────────────────
@@ -105,7 +132,7 @@ pub trait Authority {
 pub struct State {
     #[serde(default)]
     pub leases: Vec<HeldLease>,
-    /// The last fetch per repo root.
+    /// The last fetch per repo root, keyed by `root_key`.
     #[serde(default)]
     pub fetches: BTreeMap<String, FetchMark>,
     /// When the authority last failed to answer.
@@ -116,7 +143,8 @@ pub struct State {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HeldLease {
     pub resource: String,
-    /// The repo root as `git rev-parse --show-toplevel` prints it.
+    /// The repo root from `git rev-parse --show-toplevel`, through
+    /// `normalize_root`.
     pub repo_root: String,
     /// The folder as the shared-paths file lists it, with a trailing `/`.
     pub folder: String,
@@ -178,6 +206,66 @@ pub fn save_state(dir: &Path, session: &str, state: &State) -> std::io::Result<(
     })
 }
 
+/// A lock file that keeps two hooks of one session from saving over each
+/// other's change. Dropping it removes the file.
+struct StateLock(PathBuf);
+
+impl Drop for StateLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Take the session's lock file, waiting up to `wait`. A lock file older than
+/// `LOCK_STALE` belongs to a hook that was killed, and is taken over.
+fn lock_state(dir: &Path, session: &str, wait: Duration) -> Option<StateLock> {
+    std::fs::create_dir_all(dir).ok()?;
+    let path = dir.join(format!("{session}.lock"));
+    let deadline = Instant::now() + wait;
+    loop {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(_) => return Some(StateLock(path)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let stale = std::fs::metadata(&path)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|age| age > LOCK_STALE);
+                if stale {
+                    let _ = std::fs::remove_file(&path);
+                    continue;
+                }
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+/// Load the state, change it and save it under the session's lock. A hook
+/// decides on the state it loaded at its start and applies only its own
+/// changes here, so a change another hook saved in between is kept. When the
+/// lock is not free in time, the change is saved without it.
+fn update_state(dir: &Path, session: &str, change: impl FnOnce(&mut State)) {
+    let _lock = lock_state(dir, session, LOCK_WAIT);
+    let mut state = load_state(dir, session);
+    change(&mut state);
+    let _ = save_state(dir, session, &state);
+}
+
+/// Delete the session's state under its lock.
+fn remove_state(dir: &Path, session: &str) {
+    let _lock = lock_state(dir, session, LOCK_WAIT);
+    let _ = std::fs::remove_file(state_file(dir, session));
+}
+
 // ── Shared folders ──────────────────────────────────────────────────────
 
 /// The folders in a shared-paths file, normalized to `a/b/`. A `#` starts a
@@ -227,6 +315,34 @@ pub fn match_folder<'a>(
         })
         .max_by_key(|f| f.len())
         .map(String::as_str)
+}
+
+/// A repo root in one spelling: `/` separators, a lower-case drive letter, no
+/// trailing `/`. Git prints `C:/x` and a tool can give `c:\x` for one folder.
+pub fn normalize_root(raw: &str) -> String {
+    let mut root = raw.trim().replace('\\', "/");
+    while root.len() > 1 && root.ends_with('/') && !root.ends_with(":/") {
+        root.pop();
+    }
+    let bytes = root.as_bytes();
+    if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+        root.replace_range(0..1, &root[0..1].to_ascii_lowercase());
+    }
+    root
+}
+
+/// The key of a repo root in `State::fetches`.
+fn root_key(root: &str, case_insensitive: bool) -> String {
+    let root = normalize_root(root);
+    if case_insensitive {
+        root.to_lowercase()
+    } else {
+        root
+    }
+}
+
+fn same_root(a: &str, b: &str, case_insensitive: bool) -> bool {
+    root_key(a, case_insensitive) == root_key(b, case_insensitive)
 }
 
 /// The machine-independent name of a repo, from its `origin` URL: host and
@@ -345,6 +461,7 @@ fn git_command(dir: &Path) -> Command {
     cmd.arg("-C")
         .arg(dir)
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GCM_INTERACTIVE", "never")
         .stdin(Stdio::null());
     cmd
 }
@@ -412,7 +529,7 @@ pub fn locate(file: &Path) -> Option<Located> {
     }
     let out = git(dir, &["rev-parse", "--show-toplevel", "--show-prefix"])?;
     let mut lines = out.lines();
-    let repo_root = lines.next()?.trim().to_string();
+    let repo_root = normalize_root(lines.next()?);
     let prefix = lines.next().unwrap_or("").trim();
     let rest: Vec<String> = file
         .strip_prefix(dir)
@@ -490,6 +607,14 @@ pub struct Ctx<'a> {
     pub host: String,
     pub fetch_timeout: Duration,
     pub case_insensitive: bool,
+    /// No authority call starts unless it can finish by this time.
+    pub deadline: Instant,
+}
+
+impl Ctx<'_> {
+    fn has_time_for_a_call(&self) -> bool {
+        Instant::now() + CALL_BUDGET <= self.deadline
+    }
 }
 
 fn session_of(input: &Value) -> Option<&str> {
@@ -536,9 +661,10 @@ pub fn pre(input: &Value, ctx: &Ctx) -> Option<String> {
     let file = edited_file(input)?;
     let target = shared_target(&file, ctx.case_insensitive)?;
     let root = PathBuf::from(&target.repo_root);
-    let mut state = load_state(&ctx.state_dir, session);
+    let key = root_key(&target.repo_root, ctx.case_insensitive);
+    let loaded = load_state(&ctx.state_dir, session);
 
-    let fetch = match state.fetches.get(&target.repo_root) {
+    let fetch = match loaded.fetches.get(&key) {
         Some(m) if ctx.now < m.at.saturating_add(FETCH_INTERVAL_SECS) => {
             if m.ok {
                 FetchPlan::UseLast
@@ -549,20 +675,32 @@ pub fn pre(input: &Value, ctx: &Ctx) -> Option<String> {
         _ => FetchPlan::Fetch,
     };
 
+    let mut work = loaded.clone();
     let fetch_timeout = ctx.fetch_timeout;
     let folder = target.folder.as_str();
-    let (lease_notice, (pull_notice, fetched)) = std::thread::scope(|s| {
+    let ((lease_notice, resource), (pull_notice, fetched)) = std::thread::scope(|s| {
         let git_check = s.spawn(|| git_part(&root, folder, fetch, fetch_timeout));
-        let lease_notice = lease_part(&mut state, ctx, session, &target);
-        (lease_notice, git_check.join().unwrap_or((None, None)))
+        let lease = lease_part(&mut work, ctx, session, &target);
+        (lease, git_check.join().unwrap_or((None, None)))
     });
 
-    if let Some(ok) = fetched {
-        state
-            .fetches
-            .insert(target.repo_root.clone(), FetchMark { at: ctx.now, ok });
-    }
-    let _ = save_state(&ctx.state_dir, session, &state);
+    update_state(&ctx.state_dir, session, |state| {
+        if let Some(resource) = &resource {
+            state.leases.retain(|l| &l.resource != resource);
+            state.leases.extend(
+                work.leases
+                    .iter()
+                    .filter(|l| &l.resource == resource)
+                    .cloned(),
+            );
+        }
+        if work.relay_failed_at != loaded.relay_failed_at {
+            state.relay_failed_at = work.relay_failed_at;
+        }
+        if let Some(ok) = fetched {
+            state.fetches.insert(key, FetchMark { at: ctx.now, ok });
+        }
+    });
 
     let notices: Vec<String> = [lease_notice, pull_notice].into_iter().flatten().collect();
     (!notices.is_empty()).then(|| notices.join("\n"))
@@ -597,24 +735,34 @@ fn git_part(
     }
 }
 
+/// Claim or confirm the folder's lease in `state`. Returns the conflict
+/// notice, and the resource whose entry in `state` the caller must save.
 fn lease_part(
     state: &mut State,
     ctx: &Ctx,
     session: &str,
     target: &SharedTarget,
-) -> Option<String> {
-    let authority = ctx.authority?;
+) -> (Option<String>, Option<String>) {
+    let Some(authority) = ctx.authority else {
+        return (None, None);
+    };
     let root = Path::new(&target.repo_root);
-    let identity = repo_identity(&git(root, &["remote", "get-url", "origin"])?)?;
+    let Some(identity) =
+        git(root, &["remote", "get-url", "origin"]).and_then(|url| repo_identity(&url))
+    else {
+        return (None, None);
+    };
     let resource = format!("{identity}/{}", target.folder);
     let now = ctx.now;
+    let done = |notice: Option<String>| (notice, Some(resource.clone()));
 
     if let Some(i) = state.leases.iter().position(|l| l.resource == resource) {
         state.leases[i].last_edit = now;
         if now < state.leases[i].checked_at.saturating_add(RECHECK_SECS)
             || state.relay_backed_off(now)
+            || !ctx.has_time_for_a_call()
         {
-            return None;
+            return done(None);
         }
         let reason = claim_reason(root, &ctx.host);
         let lease_id = state.leases[i].lease_id.clone();
@@ -622,24 +770,25 @@ fn lease_part(
             Ok(ClaimReply::Granted) => {
                 state.leases[i].checked_at = now;
                 state.relay_failed_at = None;
-                return None;
+                return done(None);
             }
             Ok(ClaimReply::Conflict { holder, reason }) => {
                 state.leases.remove(i);
                 state.relay_failed_at = None;
-                return Some(conflict_notice(&target.folder, &holder, &reason));
+                return done(Some(conflict_notice(&target.folder, &holder, &reason)));
             }
             Ok(ClaimReply::Refused(_)) => {
                 state.leases.remove(i);
             }
-            Err(_) => {
+            Err(CallError::NoAnswer) => return done(None),
+            Err(CallError::Unreachable(_)) => {
                 state.relay_failed_at = Some(now);
-                return None;
+                return done(None);
             }
         }
     }
-    if state.relay_backed_off(now) {
-        return None;
+    if state.relay_backed_off(now) || !ctx.has_time_for_a_call() {
+        return done(None);
     }
 
     let reason = claim_reason(root, &ctx.host);
@@ -656,20 +805,22 @@ fn lease_part(
         Ok(ClaimReply::Granted) => {
             state.leases.push(held(now));
             state.relay_failed_at = None;
-            None
+            done(None)
         }
         Ok(ClaimReply::Conflict { holder, reason }) => {
             state.relay_failed_at = None;
-            Some(conflict_notice(&target.folder, &holder, &reason))
+            done(Some(conflict_notice(&target.folder, &holder, &reason)))
         }
-        Ok(ClaimReply::Refused(_)) => None,
-        Err(_) => {
+        Ok(ClaimReply::Refused(_)) => done(None),
+        Err(err) => {
             // The claim may have reached the authority. Keeping its id makes
             // the next edit ask again with it, which either confirms the lease
             // or creates it.
             state.leases.push(held(0));
-            state.relay_failed_at = Some(now);
-            None
+            if matches!(err, CallError::Unreachable(_)) {
+                state.relay_failed_at = Some(now);
+            }
+            done(None)
         }
     }
 }
@@ -687,39 +838,44 @@ pub fn post(input: &Value, ctx: &Ctx) {
     let Some(session) = session_of(input) else {
         return;
     };
-    let mut state = load_state(&ctx.state_dir, session);
-    if state.leases.is_empty() {
+    let mut work = load_state(&ctx.state_dir, session);
+    if work.leases.is_empty() {
         return;
     }
 
-    if let Some(file) = edited_file(input) {
-        if let Some(target) = shared_target(&file, ctx.case_insensitive) {
-            for l in state
-                .leases
-                .iter_mut()
-                .filter(|l| l.repo_root == target.repo_root && l.folder == target.folder)
-            {
-                l.last_edit = ctx.now;
-            }
+    let edited = edited_file(input).and_then(|f| shared_target(&f, ctx.case_insensitive));
+    let is_edited = |l: &HeldLease, t: &SharedTarget| {
+        same_root(&l.repo_root, &t.repo_root, ctx.case_insensitive) && l.folder == t.folder
+    };
+    if let Some(target) = &edited {
+        for l in work.leases.iter_mut().filter(|l| is_edited(l, target)) {
+            l.last_edit = ctx.now;
         }
     }
 
-    let mut to_release: BTreeSet<String> = idle_leases(&state, ctx.now);
+    let mut to_release: BTreeSet<String> = idle_leases(&work, ctx.now);
     if pushed_now(input) {
-        for l in &state.leases {
+        for l in &work.leases {
             if folder_pushed(Path::new(&l.repo_root), &l.folder) {
                 to_release.insert(l.resource.clone());
             }
         }
     }
 
-    if !to_release.is_empty() {
-        if let Some(authority) = ctx.authority {
-            let released = release_resources(authority, session, Some(&to_release));
-            state.leases.retain(|l| !released.contains(&l.resource));
+    let released = match ctx.authority {
+        Some(authority) if !to_release.is_empty() => {
+            release_resources(authority, session, Some(&to_release), ctx)
         }
-    }
-    let _ = save_state(&ctx.state_dir, session, &state);
+        _ => BTreeSet::new(),
+    };
+    update_state(&ctx.state_dir, session, |state| {
+        if let Some(target) = &edited {
+            for l in state.leases.iter_mut().filter(|l| is_edited(l, target)) {
+                l.last_edit = ctx.now;
+            }
+        }
+        state.leases.retain(|l| !released.contains(&l.resource));
+    });
 }
 
 /// The resources whose folder the session has not edited for
@@ -744,63 +900,126 @@ fn pushed_now(input: &Value) -> bool {
 }
 
 /// Release this session's fleet leases on `resources`, or on every resource
-/// when `None`. Returns the resources this session no longer holds.
+/// when `None`, as long as `ctx` has time. Returns the resources this session
+/// no longer holds.
 fn release_resources(
     authority: &dyn Authority,
     session: &str,
     resources: Option<&BTreeSet<String>>,
+    ctx: &Ctx,
 ) -> BTreeSet<String> {
+    if !ctx.has_time_for_a_call() {
+        return BTreeSet::new();
+    }
     let Ok(leases) = authority.list() else {
         return BTreeSet::new();
     };
-    let mut failed = BTreeSet::new();
-    for l in &leases {
-        let mine = l.owner.split_once('@').map(|(s, _)| s) == Some(session);
-        let wanted = resources.is_none_or(|r| r.contains(&l.resource));
-        if mine && wanted && authority.release(&l.id, session).is_err() {
-            failed.insert(l.resource.clone());
+    let mine = |l: &&FleetLease| l.owner.split_once('@').map(|(s, _)| s) == Some(session);
+    let mut not_released = BTreeSet::new();
+    for l in leases.iter().filter(mine) {
+        if !resources.is_none_or(|r| r.contains(&l.resource)) {
+            continue;
+        }
+        if !ctx.has_time_for_a_call() || authority.release(&l.id, session).is_err() {
+            not_released.insert(l.resource.clone());
         }
     }
     let mut released: BTreeSet<String> = match resources {
         Some(r) => r.clone(),
         None => leases
             .iter()
-            .filter(|l| l.owner.split_once('@').map(|(s, _)| s) == Some(session))
+            .filter(mine)
             .map(|l| l.resource.clone())
             .collect(),
     };
-    released.retain(|r| !failed.contains(r));
+    released.retain(|r| !not_released.contains(r));
     released
 }
 
-/// SessionEnd: release every fleet lease the session holds and forget its
-/// state. A session that never touched a shared folder has no state file and
-/// costs nothing here.
-pub fn end(input: &Value, ctx: &Ctx) {
+/// SessionEnd: start the end worker for the session and return. Without an
+/// authority, or when the worker cannot start, only the state is deleted; a
+/// lease the session still holds then expires at its TTL.
+pub fn end(input: &Value, ctx: &Ctx, start_worker: impl FnOnce(&str) -> std::io::Result<()>) {
     let Some(session) = session_of(input) else {
         return;
     };
-    let file = state_file(&ctx.state_dir, session);
-    if !file.exists() {
+    if ctx.authority.is_some() && start_worker(session).is_ok() {
+        return;
+    }
+    remove_state(&ctx.state_dir, session);
+}
+
+/// The end worker: release every fleet lease the authority lists for the
+/// session, then delete its state. It asks the authority even when there is
+/// no state file, because a hook killed before it saved can leave a granted
+/// lease that no file records.
+pub fn end_worker(session: &str, ctx: &Ctx) {
+    if !valid_session(session) {
         return;
     }
     if let Some(authority) = ctx.authority {
-        release_resources(authority, session, None);
+        release_resources(authority, session, None, ctx);
     }
-    let _ = std::fs::remove_file(file);
+    remove_state(&ctx.state_dir, session);
+}
+
+/// Start `claudectl coord lease-hook end-worker <session>` as a process that
+/// outlives the hook, with no console and no standard streams.
+fn start_end_worker(session: &str) -> std::io::Result<()> {
+    let exe = std::env::current_exe()?;
+    let command = || {
+        let mut cmd = Command::new(&exe);
+        cmd.args(["coord", "lease-hook", "end-worker", session])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        cmd
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+        let detached = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
+        // A job that the hook runs in may end every process in it when the
+        // hook ends. Breaking away from it fails when the job does not allow
+        // that, and then the worker starts inside the job.
+        command()
+            .creation_flags(detached | CREATE_BREAKAWAY_FROM_JOB)
+            .spawn()
+            .or_else(|_| command().creation_flags(detached).spawn())
+            .map(|_| ())
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command().process_group(0).spawn().map(|_| ())
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        command().spawn().map(|_| ())
+    }
 }
 
 // ── Entry point ─────────────────────────────────────────────────────────
 
-/// `claudectl coord lease-hook <event>`. Prints at most one advisory hook
-/// output and never fails.
-pub fn run(event: &str) {
-    let mut buf = String::new();
-    if std::io::stdin().read_to_string(&mut buf).is_err() {
-        return;
-    }
-    let Ok(input) = serde_json::from_str::<Value>(&buf) else {
-        return;
+/// `claudectl coord lease-hook <event> [session]`. Prints at most one
+/// advisory hook output and never fails. `end-worker` takes the session as
+/// an argument and reads no input.
+pub fn run(event: &str, session: Option<&str>) {
+    let started = Instant::now();
+    let input = if event == "end-worker" {
+        Value::Null
+    } else {
+        let mut buf = String::new();
+        if std::io::stdin().read_to_string(&mut buf).is_err() {
+            return;
+        }
+        let Ok(input) = serde_json::from_str::<Value>(&buf) else {
+            return;
+        };
+        input
     };
     let Some(state_dir) = state_dir() else {
         return;
@@ -809,6 +1028,12 @@ pub fn run(event: &str) {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
+    let budget = match event {
+        "pre" => PRE_BUDGET,
+        "post" => POST_BUDGET,
+        "end-worker" => END_WORKER_BUDGET,
+        _ => Duration::ZERO,
+    };
     let authority = relay_authority::from_config();
     let ctx = Ctx {
         state_dir,
@@ -817,6 +1042,7 @@ pub fn run(event: &str) {
         host: host_name(),
         fetch_timeout: FETCH_TIMEOUT,
         case_insensitive: cfg!(any(windows, target_os = "macos")),
+        deadline: started + budget,
     };
     match event {
         "pre" => {
@@ -831,7 +1057,12 @@ pub fn run(event: &str) {
             }
         }
         "post" => post(&input, &ctx),
-        "end" => end(&input, &ctx),
+        "end" => end(&input, &ctx, start_end_worker),
+        "end-worker" => {
+            if let Some(session) = session {
+                end_worker(session, &ctx);
+            }
+        }
         _ => {}
     }
 }
@@ -852,13 +1083,12 @@ mod relay_authority {
     use crate::coord::store;
     use crate::coord::types::{Lease, LeaseMode};
     use crate::relay::MessageType;
-    use crate::relay::lease::ClaimRequest;
+    use crate::relay::lease::{ClaimRequest, NO_ANSWER};
 
-    /// How long one request waits for the authority's answer.
-    const ANSWER_TIMEOUT: Duration = Duration::from_secs(3);
-    /// The most one call may take, connection included. A dial to a machine
-    /// that is off can take longer than a hook may run.
-    const CALL_BUDGET: Duration = Duration::from_secs(5);
+    /// Two attempts that each wait this long for an answer fit in
+    /// `CALL_BUDGET` with time left for the connections.
+    const ANSWER_TIMEOUT: Duration = Duration::from_millis(1800);
+    const ATTEMPTS: u32 = 2;
 
     pub struct RelayAuthority;
 
@@ -871,15 +1101,25 @@ mod relay_authority {
             .map(|_| RelayAuthority)
     }
 
-    fn call(msg_type: MessageType, payload: Value) -> Result<Value, String> {
+    /// One request, on a thread, so that a dial to a machine that is off
+    /// cannot hold the hook past `CALL_BUDGET`. Running out of budget counts as
+    /// unreachable: the answers alone take at most 3.6 s, so the connections
+    /// were slow.
+    fn call(msg_type: MessageType, payload: Value) -> Result<Value, CallError> {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let reply = crate::coord::cli::fleet_ask(msg_type, payload, 1, ANSWER_TIMEOUT)
+            let reply = crate::coord::cli::fleet_ask(msg_type, payload, ATTEMPTS, ANSWER_TIMEOUT)
                 .map_err(|e| e.to_string());
             let _ = tx.send(reply);
         });
-        rx.recv_timeout(CALL_BUDGET)
-            .map_err(|_| "no answer from the lease authority in time".to_string())?
+        match rx.recv_timeout(CALL_BUDGET) {
+            Ok(Ok(reply)) => Ok(reply),
+            Ok(Err(e)) if e.starts_with(NO_ANSWER) => Err(CallError::NoAnswer),
+            Ok(Err(e)) => Err(CallError::Unreachable(e)),
+            Err(_) => Err(CallError::Unreachable(
+                "no answer from the lease authority in time".to_string(),
+            )),
+        }
     }
 
     impl Authority for RelayAuthority {
@@ -889,7 +1129,7 @@ mod relay_authority {
             session: &str,
             resource: &str,
             reason: &str,
-        ) -> Result<ClaimReply, String> {
+        ) -> Result<ClaimReply, CallError> {
             let req = ClaimRequest {
                 request_id: store::gen_id("req"),
                 lease_id: lease_id.to_string(),
@@ -914,7 +1154,7 @@ mod relay_authority {
             })
         }
 
-        fn release(&self, lease_id: &str, session: &str) -> Result<(), String> {
+        fn release(&self, lease_id: &str, session: &str) -> Result<(), CallError> {
             let reply = call(
                 MessageType::LeaseRelease,
                 json!({
@@ -925,20 +1165,22 @@ mod relay_authority {
             )?;
             match reply["outcome"].as_str().unwrap_or("") {
                 "released" | "not_found" | "not_active" => Ok(()),
-                other => Err(other.to_string()),
+                other => Err(CallError::Unreachable(other.to_string())),
             }
         }
 
-        fn list(&self) -> Result<Vec<FleetLease>, String> {
+        fn list(&self) -> Result<Vec<FleetLease>, CallError> {
             let reply = call(
                 MessageType::LeaseList,
                 json!({"request_id": store::gen_id("req")}),
             )?;
             if reply["outcome"] != "list" {
-                return Err("the lease authority did not list its leases".to_string());
+                return Err(CallError::Unreachable(
+                    "the lease authority did not list its leases".to_string(),
+                ));
             }
-            let leases: Vec<Lease> =
-                serde_json::from_value(reply["leases"].clone()).map_err(|e| e.to_string())?;
+            let leases: Vec<Lease> = serde_json::from_value(reply["leases"].clone())
+                .map_err(|e| CallError::Unreachable(e.to_string()))?;
             Ok(leases
                 .into_iter()
                 .filter(|l| l.resource_kind == store::PATH_GLOB)
@@ -954,18 +1196,20 @@ mod relay_authority {
 
 #[cfg(not(feature = "relay"))]
 mod relay_authority {
+    use super::{Authority, CallError, ClaimReply, FleetLease};
+
     /// Without the relay there is no fleet lease. The `Authority` bound makes
     /// `from_config` type-check in `run`, and it never returns a value.
     pub enum RelayAuthority {}
 
-    impl super::Authority for RelayAuthority {
-        fn claim(&self, _: &str, _: &str, _: &str, _: &str) -> Result<super::ClaimReply, String> {
+    impl Authority for RelayAuthority {
+        fn claim(&self, _: &str, _: &str, _: &str, _: &str) -> Result<ClaimReply, CallError> {
             match *self {}
         }
-        fn release(&self, _: &str, _: &str) -> Result<(), String> {
+        fn release(&self, _: &str, _: &str) -> Result<(), CallError> {
             match *self {}
         }
-        fn list(&self) -> Result<Vec<super::FleetLease>, String> {
+        fn list(&self) -> Result<Vec<FleetLease>, CallError> {
             match *self {}
         }
     }
@@ -1194,7 +1438,10 @@ mod tests {
         other: Option<(String, String)>,
         released: RefCell<Vec<String>>,
         claims: RefCell<u32>,
+        /// Every call fails to connect.
         down: bool,
+        /// Every claim is sent and gets no answer.
+        silent: bool,
     }
 
     impl Authority for Fake {
@@ -1204,10 +1451,13 @@ mod tests {
             session: &str,
             resource: &str,
             _reason: &str,
-        ) -> Result<ClaimReply, String> {
+        ) -> Result<ClaimReply, CallError> {
             *self.claims.borrow_mut() += 1;
             if self.down {
-                return Err("down".into());
+                return Err(CallError::Unreachable("down".into()));
+            }
+            if self.silent {
+                return Err(CallError::NoAnswer);
             }
             if let Some((holder, reason)) =
                 self.other.as_ref().filter(|_| resource.ends_with("/sdk/"))
@@ -1228,15 +1478,15 @@ mod tests {
             Ok(ClaimReply::Granted)
         }
 
-        fn release(&self, lease_id: &str, _session: &str) -> Result<(), String> {
+        fn release(&self, lease_id: &str, _session: &str) -> Result<(), CallError> {
             self.leases.borrow_mut().retain(|l| l.id != lease_id);
             self.released.borrow_mut().push(lease_id.to_string());
             Ok(())
         }
 
-        fn list(&self) -> Result<Vec<FleetLease>, String> {
+        fn list(&self) -> Result<Vec<FleetLease>, CallError> {
             if self.down {
-                return Err("down".into());
+                return Err(CallError::Unreachable("down".into()));
             }
             Ok(self.leases.borrow().clone())
         }
@@ -1267,12 +1517,14 @@ mod tests {
                 resource: "r/sdk/".into(),
             },
         ]);
+        let dir = tempfile::tempdir().unwrap();
+        let c = ctx(dir.path(), 0, None);
         let want: BTreeSet<String> = ["r/sdk/".to_string()].into();
-        let released = release_resources(&fake, "me", Some(&want));
+        let released = release_resources(&fake, "me", Some(&want), &c);
         assert_eq!(released, want);
         assert_eq!(*fake.released.borrow(), vec!["l1", "l2"]);
 
-        release_resources(&fake, "me", None);
+        release_resources(&fake, "me", None, &c);
         assert_eq!(*fake.released.borrow(), vec!["l1", "l2", "l3"]);
     }
 
@@ -1348,6 +1600,7 @@ mod tests {
             host: "pc-1".to_string(),
             fetch_timeout: Duration::from_secs(30),
             case_insensitive: false,
+            deadline: Instant::now() + Duration::from_secs(60),
         }
     }
 
@@ -1523,7 +1776,7 @@ mod tests {
         assert!(left[0].ends_with("/other/"), "{left:?}");
         assert_eq!(load_state(state.path(), "s1").leases.len(), 1);
 
-        end(&json!({"session_id": "s1"}), &c);
+        end_worker("s1", &c);
         assert!(fake.leases.borrow().is_empty());
         assert!(!state.path().join("s1.json").exists());
     }
@@ -1550,5 +1803,128 @@ mod tests {
         );
         assert!(fake.leases.borrow().is_empty());
         assert!(load_state(state.path(), "s1").leases.is_empty());
+    }
+
+    #[test]
+    fn a_claim_without_an_answer_does_not_back_off_and_is_asked_again() {
+        let r = repos();
+        let state = tempfile::tempdir().unwrap();
+        let fake = Fake {
+            silent: true,
+            ..Fake::default()
+        };
+        let file = r.a.join("other/b.c");
+        pre(
+            &edit_input("s1", &file),
+            &ctx(state.path(), 1_000, Some(&fake)),
+        );
+        let saved = load_state(state.path(), "s1");
+        assert_eq!(saved.relay_failed_at, None);
+        assert_eq!(saved.leases.len(), 1);
+        assert_eq!(saved.leases[0].checked_at, 0);
+        pre(
+            &edit_input("s1", &file),
+            &ctx(state.path(), 1_010, Some(&fake)),
+        );
+        assert_eq!(*fake.claims.borrow(), 2);
+        assert_eq!(load_state(state.path(), "s1").leases.len(), 1);
+    }
+
+    #[test]
+    fn pre_starts_no_claim_it_has_no_time_to_finish() {
+        let r = repos();
+        let state = tempfile::tempdir().unwrap();
+        let fake = Fake::default();
+        let mut c = ctx(state.path(), 1_000, Some(&fake));
+        c.deadline = Instant::now() + CALL_BUDGET / 2;
+        pre(&edit_input("s1", &r.a.join("sdk/a.h")), &c);
+        assert_eq!(*fake.claims.borrow(), 0);
+    }
+
+    #[test]
+    fn end_starts_the_worker_and_leaves_the_releases_to_it() {
+        let state = tempfile::tempdir().unwrap();
+        let fake = Fake::default();
+        let c = ctx(state.path(), 1_000, Some(&fake));
+        let started = RefCell::new(Vec::new());
+        end(&json!({"session_id": "s1"}), &c, |s| {
+            started.borrow_mut().push(s.to_string());
+            Ok(())
+        });
+        assert_eq!(*started.borrow(), vec!["s1"]);
+        assert_eq!(fake.list().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn end_without_an_authority_only_deletes_the_state() {
+        let state = tempfile::tempdir().unwrap();
+        save_state(state.path(), "s1", &State::default()).unwrap();
+        end(
+            &json!({"session_id": "s1"}),
+            &ctx(state.path(), 1_000, None),
+            |_| panic!("no worker without an authority"),
+        );
+        assert!(!state.path().join("s1.json").exists());
+    }
+
+    #[test]
+    fn the_end_worker_asks_the_authority_even_without_a_state_file() {
+        let state = tempfile::tempdir().unwrap();
+        let fake = Fake::default();
+        fake.leases.borrow_mut().extend([
+            FleetLease {
+                id: "l1".into(),
+                owner: "s1@pc".into(),
+                resource: "r/sdk/".into(),
+            },
+            FleetLease {
+                id: "l2".into(),
+                owner: "s2@pc".into(),
+                resource: "r/gen/".into(),
+            },
+        ]);
+        end_worker("s1", &ctx(state.path(), 1_000, Some(&fake)));
+        assert_eq!(*fake.released.borrow(), vec!["l1"]);
+    }
+
+    #[test]
+    fn the_state_lock_waits_and_takes_over_a_stale_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let held = lock_state(dir.path(), "s1", Duration::ZERO).unwrap();
+        assert!(lock_state(dir.path(), "s1", Duration::from_millis(50)).is_none());
+        drop(held);
+        assert!(lock_state(dir.path(), "s1", Duration::ZERO).is_some());
+
+        let lock = dir.path().join("s1.lock");
+        let file = std::fs::File::create(&lock).unwrap();
+        file.set_modified(std::time::SystemTime::now() - LOCK_STALE * 2)
+            .unwrap();
+        drop(file);
+        assert!(lock_state(dir.path(), "s1", Duration::ZERO).is_some());
+    }
+
+    #[test]
+    fn update_state_keeps_what_another_hook_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut first = State::default();
+        first.leases.push(lease("a", 1));
+        save_state(dir.path(), "s1", &first).unwrap();
+        update_state(dir.path(), "s1", |s| s.leases.push(lease("b", 2)));
+        let resources: Vec<String> = load_state(dir.path(), "s1")
+            .leases
+            .into_iter()
+            .map(|l| l.resource)
+            .collect();
+        assert_eq!(resources, vec!["a", "b"]);
+        assert!(!dir.path().join("s1.lock").exists());
+    }
+
+    #[test]
+    fn repo_roots_in_two_spellings_are_one_root() {
+        assert_eq!(normalize_root("C:\\Users\\x\\repo\\"), "c:/Users/x/repo");
+        assert_eq!(normalize_root("c:/Users/x/repo"), "c:/Users/x/repo");
+        assert_eq!(normalize_root("/home/x/repo/"), "/home/x/repo");
+        assert!(same_root("C:\\Users\\X\\Repo", "c:/users/x/repo", true));
+        assert!(!same_root("/home/x/Repo", "/home/x/repo", false));
     }
 }

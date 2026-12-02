@@ -499,10 +499,12 @@ The hook calls the hidden command `claudectl coord lease-hook <pre|post|end>`, w
   - When another session holds the folder, it warns: `sdk/ is being changed by <session>@<peer> (<reason>). Pull its branch when it is released, or work elsewhere.`
   - It runs `git fetch` at most once per 5 minutes per repo. When the upstream of the current branch has commits that touch the folder and are not in `HEAD`, it warns `pull first: <sha> changed sdk/`.
   - A session that already holds the lease does not claim it again on each edit. It confirms the lease with the authority every 4 minutes.
-- **After a tool call:** after a successful `git push`, the hook releases the lease on each held folder that has no difference between `@{u}` and `HEAD` and no uncommitted change. It also releases the lease on a folder the session has not edited for 30 minutes.
-- **At SessionEnd:** it releases every fleet lease the session holds. A lease of a session that crashed expires at its TTL.
+- **After a tool call:** after a successful `git push`, the hook releases the lease on each held folder that has no difference between `@{u}` and `HEAD` and no uncommitted change. It also releases the lease on a folder the session has not edited for 30 minutes. A branch without an upstream has nothing to compare, so after a push without `-u` the lease is released only when the session is idle for 30 minutes or ends.
+- **At SessionEnd:** Claude Code gives SessionEnd hooks 1.5 s, and a plugin hook cannot raise that. So the hook starts `claudectl coord lease-hook end-worker <session>` as a detached process and returns. The worker releases every fleet lease the authority lists for the session, then deletes the session's state. A lease of a session that crashed, or whose worker did not run, expires at its TTL.
 
-Without `claudectl`, a `[relay] lease_authority` or the folder list, the hook says nothing. Without an authority, or when the authority does not answer, it still runs the git check. After the authority fails to answer, the hook does not ask it again for 2 minutes. Per-session state is in `~/.claudectl/coord/lease-hook/<session>.json`.
+Without `claudectl`, a `[relay] lease_authority` or the folder list, the hook says nothing. Without an authority, or when the authority does not answer, it still runs the git check. Each authority call sends its request at most twice and takes at most 5 s. When the hook cannot connect to the authority, it does not ask it again for 2 minutes. A request that was sent and got no answer does not start that pause, because another request from the same machine can take the answer. Per-session state is in `~/.claudectl/coord/lease-hook/<session>.json`, behind a lock file.
+
+Path leases overlap at folder boundaries: `sdk/` holds `sdk/x.h` but not `sdk2/`. A path lease on `**`, `*` or `/` overlaps every other path lease, the fleet's shared-folder leases too.
 
 The release carries no commit, so the "pull first" notice comes from git, not from the lease.
 
