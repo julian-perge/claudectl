@@ -337,6 +337,93 @@ pub fn cpu_busy_fraction() -> Option<f64> {
     win::cpu_busy_fraction()
 }
 
+/// Runs `argv` with no console window and its output appended to `out_log`
+/// and `err_log`, and starts it again 5 seconds after it exits. It never
+/// returns, except with an error before the first start. Windows only: a Task
+/// Scheduler task runs this, because Task Scheduler cannot hide a console
+/// program's window, redirect its output, or restart it at once.
+///
+/// This process gives up its own console window first. The child is in a job
+/// object that ends it when this process ends, so stopping the task also
+/// stops the child.
+#[cfg(windows)]
+pub fn run_kept_alive(
+    argv: &[String],
+    out_log: &std::path::Path,
+    err_log: &std::path::Path,
+) -> std::io::Result<std::convert::Infallible> {
+    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Console::FreeConsole;
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject,
+    };
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+    let (program, args) = argv
+        .split_first()
+        .ok_or_else(|| std::io::Error::other("no command to run"))?;
+    for log in [out_log, err_log] {
+        if let Some(dir) = log.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+    }
+    let open_log = |path: &std::path::Path| {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+    };
+
+    // SAFETY: plain Win32 calls. The job handle stays open for the life of
+    // this process on purpose: closing it is what ends the child.
+    let job = unsafe {
+        FreeConsole();
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if job.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let ok = SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            std::ptr::addr_of!(limits).cast(),
+            std::mem::size_of_val(&limits) as u32,
+        );
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        job
+    };
+
+    loop {
+        let started = std::process::Command::new(program)
+            .args(args)
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(std::process::Stdio::null())
+            .stdout(open_log(out_log)?)
+            .stderr(open_log(err_log)?)
+            .spawn();
+        match started {
+            Ok(mut child) => {
+                // SAFETY: both handles are valid while `child` is alive.
+                unsafe { AssignProcessToJobObject(job, child.as_raw_handle() as _) };
+                let _ = child.wait();
+            }
+            Err(e) => {
+                if let Ok(mut log) = open_log(err_log) {
+                    use std::io::Write;
+                    let _ = writeln!(log, "claudectl agent-run: cannot start {program}: {e}");
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_secs(5));
+    }
+}
+
 /// A UDP socket on `0.0.0.0:port` with `SO_REUSEADDR` set, so other processes
 /// that also set it can bind the same port. Windows only: Unix callers set
 /// `SO_REUSEADDR` and `SO_REUSEPORT` with `libc` (`relay/lan.rs`).
