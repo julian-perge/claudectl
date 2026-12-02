@@ -1,5 +1,5 @@
 /target
-Cargo.lock
+# Cargo.lock is tracked, so every machine that builds from git (cargo install --locked) gets the same dependency versions.
 *.swp
 *.swo
 .DS_Store
