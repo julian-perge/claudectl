@@ -881,7 +881,7 @@ address is resolved `--http-addr` first, then `http_addr`, then `127.0.0.1`.
 
 | Command | Description |
 |---------|-------------|
-| `relay serve [--port N]` | Start the relay listener |
+| `relay serve [--port N]` | Start the relay listener. It dials every paired peer at startup, and once a minute it dials a peer that was paired later and has no link |
 | `relay serve --http-port N --auth-token T [--http-addr ADDR]` | Also start the coordinator HTTP API. `--http-addr` defaults to `127.0.0.1` |
 | `relay install-agent [--port N] [--http-port N] [--http-addr ADDR] [--auth-token T]` | Keep the relay alive across logout and reboot (launchd, `systemd --user`, or Task Scheduler) |
 | `relay agent-status` | Whether the launchd agent is installed and running |
@@ -894,7 +894,7 @@ address is resolved `--http-addr` first, then `http_addr`, then `127.0.0.1`.
 | `relay accept <code> <peer>` | Accept a raw PSK from a peer |
 | `relay connect <host:port>` | Connect to a remote relay |
 | `relay peers` | List paired peers, live first, with status (`live`, `stale`, `never`) and when each was last heard |
-| `relay forget <peer>` | Remove a peer |
+| `relay forget <peer>` | Remove a peer. A running relay drops the peer from its mesh at its next reconnect attempt |
 | `relay prune [--older-than 7d] [--yes]` | List paired peers quiet for longer than that; `--yes` forgets them. Keeps any peer your hive depends on. Needs this machine's relay running, since it is what records heartbeats |
 | `relay identity` | Show this instance's relay identity |
 | `relay delegate <peer> <prompt>` | Delegate a task |
