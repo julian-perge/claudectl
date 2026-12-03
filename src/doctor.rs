@@ -698,10 +698,10 @@ fn check_headless_agent() -> Check {
                 message: "loaded, but it has stopped ticking — wedged, not running".into(),
                 fix_hint: Some(format!(
                     "Nothing has written the heartbeat for over {}s. \
-                     Check {} and restart with \
-                     `claudectl relay install-agent --headless`.",
+                     Check {} and restart it with {}.",
                     claudectl_core::heartbeat::STALE_SECS,
-                    err_log.display()
+                    err_log.display(),
+                    crate::relay::agent::restart_hint(crate::relay::agent::Service::Headless)
                 )),
             },
             (true, true) => Check {
@@ -771,9 +771,10 @@ fn check_relay_agent() -> Check {
                 message: "loaded, but it has stopped publishing — wedged, not running".into(),
                 fix_hint: Some(format!(
                     "Nothing has updated the fleet snapshot for over {}s. \
-                     Check {} and restart with `claudectl relay install-agent`.",
+                     Check {} and restart it with {}.",
                     claudectl_core::fleet::SNAPSHOT_STALE_SECS,
-                    err_log.display()
+                    err_log.display(),
+                    crate::relay::agent::restart_hint(crate::relay::agent::Service::Relay)
                 )),
             },
             (true, true) => Check {
