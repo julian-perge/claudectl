@@ -294,7 +294,7 @@ Sent only on a link that agreed `bus-forward`. A sender that finds the hub witho
 - The hub sends the message to the target over its lasting link, at once when the target is connected and otherwise from its queue (the `forwards` table in its `bus.db`). Every 5 s it sends each queued row whose target is connected and that it did not send in the last 60 s. It deletes a row when the target acknowledges it, or 7 days after it was queued.
 - `origin_peer` is the id the hub authenticated, never one read from the sender's payload. The hub refuses a sender that is a hive member with read access only, and a `to_peer` name that more than one hive member has.
 
-**The target** takes a `bus_forward` only from its own `lease_authority`. To any other peer it answers `wrong_hub`, and the hub keeps the row and sends it again. It stores the message in its `bus.db` with hop count `hop + 1`, as `<origin_peer>/<forward_id>`, so a second copy is not stored. It answers the hub with a `bus_forward_result`. When its store fails, it does not answer, and the hub sends again.
+**The target** takes a `bus_forward` only from its own `lease_authority`. To any other peer it answers `wrong_hub`, and the hub keeps the row and sends it again. A peer that is a hub itself answers `wrong_hub` to a forward that carries `origin_peer`, because such a forward comes from another hub. The hub logs the first `wrong_hub` for a row only. It stores the message in its `bus.db` with hop count `hop + 1`, as `<origin_peer>/<forward_id>`, so a second copy is not stored. It answers the hub with a `bus_forward_result`. When its store fails, it does not answer, and the hub sends again.
 
 ### `bus_forward` (sender → hub, one-shot; hub → target, over the link)
 
@@ -317,4 +317,4 @@ Sent only on a link that agreed `bus-forward`. A sender that finds the hub witho
 | `forward_id` | string | From the forward |
 | `origin_peer` | string | From the target only: the forward's `origin_peer` |
 | `outcome` | string | From the hub: `sent`, `queued`, `delivered` (the target is the hub), `unsupported`, `unknown_peer` or `refused`. From the target: `delivered`, `duplicate`, `refused` or `wrong_hub` (the target's `lease_authority` names another peer or none; the hub keeps the row) |
-| `reason` | string | With `unsupported` and `refused` |
+| `reason` | string | With `unsupported`, `refused` and `wrong_hub` |

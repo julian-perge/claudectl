@@ -279,9 +279,9 @@ A bus address `role@peer` names a role on another machine (#528). `bus send <rol
   - `refused`, with the reason: the send fails.
 - **On the hub itself,** `bus send` puts the message straight into the hub's queue, and `relay serve` sends it within 5 s once the target is connected.
 - **The queue:** the hub keeps a message in its `bus.db` until the target acknowledges it, and sends it again every 60 s until then. A message the target never acknowledges is deleted after 7 days. The target stores each message once, even when it gets it twice.
-- **The sender is not told** when the message reaches the other machine. On the target, the message's sender reads `<sender role>@<origin peer>`, or `anonymous@<origin peer>` when it had none, so a reply to it crosses back.
+- **The sender is not told** when the message reaches the other machine. On the target, the message's sender reads `<sender role>@<origin peer>`, or `anonymous@<origin peer>` when it had none, so a reply to it crosses back. A reply to `anonymous@<origin peer>` goes to a role named `anonymous` on that machine, if one is bound there.
 - **Hop count:** the MCP `publish` result's `hop_count` is the hop on the sending machine. The target stores `hop_count + 1`. For a forwarded message, `message_id` is the forward id, and `hub` and `forward_outcome` name the hub and its answer.
-- **The receiving machine** must run `relay serve` (or `relay connect`) with the same `lease_authority`. It takes bus messages only from that peer. A machine whose `lease_authority` names another peer, or none, answers `wrong_hub`, and the hub keeps the message and tries again until it expires.
+- **The receiving machine** must run `relay serve` (or `relay connect`) with the same `lease_authority`. It takes bus messages only from that peer. A machine whose `lease_authority` names another peer, or none, answers `wrong_hub`, and the hub keeps the message and tries again until it expires. The hub logs this once per message. A machine that is itself a hub also answers `wrong_hub` to a message another hub passes on to it.
 
 ### Hive Mind
 
