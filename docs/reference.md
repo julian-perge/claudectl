@@ -262,6 +262,27 @@ Both ends of a connection gossip: the dialler and the listener each offer the
 other whatever it has not been sent, every 12 seconds, incrementally. A peer that
 joins long after a distillation catches up on the next tick.
 
+### Bus between machines
+
+A bus address `role@peer` names a role on another machine (#528). `bus send <role@peer> <body>` and the MCP `publish` with `addressed_to = "role@peer"` both take it.
+
+- **The bus hub** is the peer in `[relay] lease_authority`, the same always-on peer that grants fleet leases. Set it on every machine, the hub included. Without it, nothing crosses machines.
+- **The address** is split at the last `@`. The part after it is a peer id or the name a hive member joined with (the label of its latest join request). The message goes to the hub unless a role with the full address is bound on this machine, or the peer part is this machine's own id (then it is the local role before the `@`). It stays here, queued for the local role of the full name as before, with a warning, in two cases: the hub knows no such peer, or the message did not reach the hub (the hub is not paired, has no address, cannot be reached, or runs a claudectl without `bus-forward`). When the message reached the hub and no answer came, the send fails, and the error names the forward id.
+- **Refused:** the reserved roles `supervisor` and `operator`, a sender that is a hive member with `hive.read` only, a name that two hive members share, and a message over the hop cap. The target stores the message with the hop count plus 1, so the sender refuses a message at hop 8 before it dials. The body limit and the leading-`/` rule apply on both ends.
+- **Delivery:** the sender dials the hub one-shot. Each attempt tries every known address of the hub and waits up to 5 s for the answer, at most 3 times. The hub's answer is one of:
+  - `sent`: the target is connected and the hub sent the message to it;
+  - `queued`: the target is not connected;
+  - `delivered`: the target is the hub, and the message is in its inbox;
+  - `duplicate`: the target is the hub and already had this message;
+  - `unsupported`: the target runs a claudectl without `bus-forward`; the hub keeps the message;
+  - `unknown_peer`: the hub knows no such peer; the message stays here as a local role;
+  - `refused`, with the reason: the send fails.
+- **On the hub itself,** `bus send` puts the message straight into the hub's queue, and `relay serve` sends it within 5 s once the target is connected.
+- **The queue:** the hub keeps a message in its `bus.db` until the target acknowledges it, and sends it again every 60 s until then. A message the target never acknowledges is deleted after 7 days. The target stores each message once, even when it gets it twice.
+- **The sender is not told** when the message reaches the other machine. On the target, the message's sender reads `<sender role>@<origin peer>`, or `anonymous@<origin peer>` when it had none, so a reply to it crosses back. A reply to `anonymous@<origin peer>` goes to a role named `anonymous` on that machine, if one is bound there.
+- **Hop count:** the MCP `publish` result's `hop_count` is the hop on the sending machine. The target stores `hop_count + 1`. For a forwarded message, `message_id` is the forward id, and `hub` and `forward_outcome` name the hub and its answer.
+- **The receiving machine** must run `relay serve` (or `relay connect`) with the same `lease_authority`. It takes bus messages only from that peer. A machine whose `lease_authority` names another peer, or none, answers `wrong_hub`, and the hub keeps the message and tries again until it expires. The hub logs this once per message. A machine that is itself a hub also answers `wrong_hub` to a message another hub passes on to it.
+
 ### Hive Mind
 
 Share knowledge, distill learnings. Local knowledge needs nothing; sharing it
@@ -502,7 +523,7 @@ The hook calls the hidden command `claudectl coord lease-hook <pre|post|end>`, w
 - **After a tool call:** after a successful `git push`, the hook releases the lease on each held folder that has no difference between its upstream and `HEAD` and no uncommitted change. It also releases the lease on a folder the session has not edited for 30 minutes. A branch without an upstream has nothing to compare, so after a push without `-u` the lease is released only when the session is idle for 30 minutes or ends.
 - **At SessionEnd:** Claude Code gives SessionEnd hooks 1.5 s, and a plugin hook cannot raise that. So the hook starts `claudectl coord lease-hook end-worker <session>` as a detached process and returns. The worker releases every fleet lease the authority lists for the session, then deletes the session's state. A lease of a session that crashed, or whose worker did not run, expires at its TTL.
 
-Without `claudectl`, a `[relay] lease_authority` or the folder list, the hook says nothing. Without an authority, or when the authority does not answer, it still runs the git check. Each authority call sends its request at most twice and takes at most 5 s. When the hook cannot connect to the authority, it does not ask it again for 2 minutes. One request that was sent and got no answer does not start that pause, because another request from the same machine can take the answer. Two in a row start a 1-minute pause. Per-session state is in `~/.claudectl/coord/lease-hook/<session>.json`, behind a lock file.
+Without `claudectl`, a `[relay] lease_authority` or the folder list, the hook says nothing. Without an authority, or when the authority does not answer, it still runs the git check. Each authority call sends its request at most twice and takes at most 5 s. When the hook cannot connect to the authority, it does not ask it again for 2 minutes. One request that was sent and got no answer does not start that pause, because on an authority older than per-connection reply handles another request from the same machine can take the answer. Two in a row start a 1-minute pause. Per-session state is in `~/.claudectl/coord/lease-hook/<session>.json`, behind a lock file.
 
 Path leases overlap at folder boundaries: `sdk/` holds `sdk/x.h` but not `sdk2/`. A path lease on `**`, `*` or `/` overlaps every other path lease, the fleet's shared-folder leases too.
 

@@ -56,6 +56,7 @@ Every frame, in either framing, is a `RelayMessage`:
 | `unknown-ok` | proto 1 (#559) | This peer skips unknown message types instead of dropping the link |
 | `frame-bin` | proto 1 (#562) | After the ack, length-prefixed binary frames, LZ4 at or above 1024 bytes (see Framing) |
 | `lease-fleet` | proto 1 (#569) | This peer can ask a lease authority for fleet-wide leases, or be one (see Fleet leases) |
+| `bus-forward` | proto 1 (#528) | This peer takes a bus message for one of its roles from the bus hub, or is the hub. Only a build with the `bus` feature advertises it (see Bus between machines) |
 
 ## Connection setup
 
@@ -282,3 +283,38 @@ Sent only on a link that agreed `lease-fleet`; a requester that finds the author
 | `waiter_id` | string | With `queued`: present it on the next poll |
 | `leases` | object[] | With `list`: the active fleet leases |
 | `message` | string | With `error` |
+
+## Bus between machines (#528)
+
+Sent only on a link that agreed `bus-forward`. A sender that finds the hub without it refuses before sending. The hub does not send to a connected target without it, and keeps the message.
+
+**The hub.**
+- One peer, named by `[relay] lease_authority` on every machine, passes bus messages on. It is the lease authority too.
+- A sender gives it a `bus_forward` on a one-shot dial, and the hub answers with a `bus_forward_result` on the same connection. The listener keeps one reply handle per one-shot connection, so two senders on one machine each get their own answer.
+- The hub sends the message to the target over its lasting link, at once when the target is connected and otherwise from its queue (the `forwards` table in its `bus.db`). Every 5 s it sends each queued row whose target is connected and that it did not send in the last 60 s. It deletes a row when the target acknowledges it, or 7 days after it was queued.
+- `origin_peer` is the id the hub authenticated, never one read from the sender's payload. The hub refuses a sender that is a hive member with read access only, and a `to_peer` name that more than one hive member has.
+
+**The target** takes a `bus_forward` only from its own `lease_authority`. It stores the message in its `bus.db` with hop count `hop + 1`, as `<origin_peer>/<forward_id>`, so a second copy is not stored. It answers the hub with a `bus_forward_result`. When its store fails, it does not answer, and the hub sends again. To a forward from any other peer, the target answers `wrong_hub`. A peer that is a hub itself answers `wrong_hub` to a forward that carries `origin_peer`, because such a forward comes from another hub. On `wrong_hub`, the hub keeps the row and sends it again, and logs only the first `wrong_hub` for that row from its target.
+
+### `bus_forward` (sender → hub, one-shot; hub → target, over the link)
+
+| Key | Type | Req | Meaning |
+| --- | --- | --- | --- |
+| `forward_id` | string | yes | Chosen by the sender and reused across retries. 1–96 of `A-Z a-z 0-9 _ - .` |
+| `to_role` | string | yes | The role on the target. ≤ 128 bytes, no control characters, not a reserved role |
+| `to_peer` | string | yes | From the sender: a peer id or a hive member's name. From the hub: the target's peer id |
+| `origin_peer` | string | hub only | The sender's peer id |
+| `sender_role` | string | no | ≤ 128 bytes. The target stores it as `<sender_role>@<origin_peer>`, or `anonymous@<origin_peer>` when it is absent |
+| `subject`, `msg_type`, `body` | string | yes | The bus policy: subject grammar, ≤ 256 bytes; type allowlist; body ≤ 8192 bytes |
+| `priority` | string | no | `high`, `normal` (default) or `low` |
+| `thread_id` | string | no | ≤ 128 bytes |
+| `hop` | u64 | yes | The hop count on the sending machine, ≤ 7, because the target stores `hop + 1` and the cap is 8 |
+
+### `bus_forward_result` (hub → sender; target → hub)
+
+| Key | Type | Meaning |
+| --- | --- | --- |
+| `forward_id` | string | From the forward |
+| `origin_peer` | string | From the target only: the forward's `origin_peer` |
+| `outcome` | string | From the hub: `sent`, `queued`, `delivered` (the target is the hub), `unsupported`, `unknown_peer` or `refused`. From the target: `delivered`, `duplicate`, `refused` or `wrong_hub` (the target's `lease_authority` names another peer or none; the hub keeps the row) |
+| `reason` | string | With `unsupported`, `refused` and `wrong_hub` |

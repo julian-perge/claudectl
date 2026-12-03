@@ -1,5 +1,9 @@
 pub mod advertise;
 pub mod agent;
+/// The bus between machines (#528). It reads and writes `bus.db`, so it
+/// needs `bus` as well as `relay`.
+#[cfg(feature = "bus")]
+pub mod busfwd;
 pub mod capabilities;
 pub mod cli;
 pub mod crypto;
@@ -116,6 +120,15 @@ pub enum MessageType {
     LeaseList,
     /// The authority's answer to any of the three above.
     LeaseResult,
+
+    // Layer 2: the bus between machines (#528), sent only on links that
+    // agreed `bus-forward`. A sender gives one bus message to the hub, and
+    // the hub gives it to the target peer, at once or from its queue.
+    /// One bus message for a role on another machine.
+    BusForward,
+    /// The answer to a `BusForward`: from the hub to the sender, or from the
+    /// target peer to the hub.
+    BusForwardResult,
 
     /// A `msg_type` this build doesn't know (#559). Never sent: it exists so a
     /// newer peer's frame parses instead of failing serde, which used to end

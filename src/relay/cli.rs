@@ -430,6 +430,18 @@ fn cmd_serve(
         None => {}
     }
 
+    // The bus between machines (#528). The lease authority is also the bus
+    // hub, because it is the always-on peer every machine is paired with.
+    #[cfg(feature = "bus")]
+    let mut bus_bridge =
+        super::busfwd::Bridge::new(identity.as_str(), relay_cfg.lease_authority.as_deref());
+    #[cfg(feature = "bus")]
+    let bus_directory = super::busfwd::LocalDirectory::new(identity.as_str());
+    #[cfg(feature = "bus")]
+    if bus_bridge.is_hub() {
+        println!("Bus: this machine is the bus hub for role@peer addresses");
+    }
+
     // #464: listening is not enough. Two machines that both only serve would
     // each wait for the other forever, so dial the peers we already know.
     // Advertise our listening port so peers can dial us back (#484), but
@@ -670,6 +682,7 @@ fn cmd_serve(
             let messages = reg.drain_messages();
             #[cfg(feature = "hive")]
             let connected_now = reg.connected_peers();
+            replies.prune_stale();
             for (from_peer, msg) in messages {
                 // #455: the gossip arms live in one module both loops call.
                 // Keeping a copy in each is what let the dialling loop quietly
@@ -683,6 +696,17 @@ fn cmd_serve(
                     }
                     continue;
                 }
+                #[cfg(feature = "bus")]
+                if let Some(out) = bus_bridge.handle_inbound(
+                    &from_peer,
+                    &msg,
+                    &*reg,
+                    &bus_directory,
+                    super::epoch_ms(),
+                ) {
+                    send_bus_out(&reg, Some(&replies), out);
+                    continue;
+                }
                 // Fleet leases (#569). A request arrives on a one-shot
                 // connection, so the answer goes back on that connection,
                 // with the registry as the fallback for a lasting link.
@@ -692,7 +716,7 @@ fn cmd_serve(
                         lease_authority.answer(&from_peer, &msg, local_feed.sessions(), &reg);
                     let reply = super::lease::result_message(identity.as_str(), answer);
                     if let Err(e) = replies
-                        .reply(&from_peer, &reply)
+                        .reply(&from_peer, &msg.id, &reply)
                         .or_else(|_| reg.send_to(from_peer.as_str(), &reply))
                     {
                         println!(
@@ -891,7 +915,7 @@ fn cmd_serve(
                                                 identity.as_str(),
                                             );
                                             let sent_ack = replies
-                                                .reply(&from_peer, &ack)
+                                                .reply(&from_peer, &msg.id, &ack)
                                                 .or_else(|_| reg.send_to(from_peer.as_str(), &ack));
                                             if let Err(e) = sent_ack {
                                                 println!(
@@ -905,6 +929,10 @@ fn cmd_serve(
                                                 "[{ts}] session {} from {from_peer}: {e}",
                                                 chunk.session_id
                                             );
+                                            // No ack will come, so end the
+                                            // connection now rather than let
+                                            // the sender wait out its timeouts.
+                                            replies.release(&from_peer, &msg.id);
                                         }
                                     }
                                 }
@@ -1064,6 +1092,15 @@ fn cmd_serve(
                 hive.sync_if_due(std::time::Instant::now(), reg.connected_peers())
             {
                 let _ = reg.send_to(target.as_str(), &sync_msg);
+            }
+
+            // #528: the hub sends what it queued for a peer once that peer is
+            // connected. A timer, like the hive sync above, because the mesh
+            // has no event for a peer that has just connected.
+            #[cfg(feature = "bus")]
+            {
+                let out = bus_bridge.flush_if_due(std::time::Instant::now(), &*reg);
+                send_bus_out(&reg, None, out);
             }
 
             // #506: a paired peer that moved announces itself from its new
@@ -1551,6 +1588,17 @@ fn run_connect_loop(registry: &Arc<Mutex<PeerRegistry>>, identity: &str) {
         r.store(false, std::sync::atomic::Ordering::Relaxed);
     });
     let identity = super::PeerId(identity.to_string());
+    // #528: a foreground link also takes bus messages from the hub, or the
+    // hub's forward would reach the `_` arm below and be lost.
+    #[cfg(feature = "bus")]
+    let mut bus_bridge = {
+        let hub = crate::config::Config::load()
+            .relay
+            .and_then(|r| r.lease_authority);
+        super::busfwd::Bridge::new(identity.as_str(), hub.as_deref())
+    };
+    #[cfg(feature = "bus")]
+    let bus_directory = super::busfwd::LocalDirectory::new(identity.as_str());
 
     // A machine that only connects out still advertises its own sessions, so
     // the fleet view is symmetric regardless of which side dialled.
@@ -1571,6 +1619,17 @@ fn run_connect_loop(registry: &Arc<Mutex<PeerRegistry>>, identity: &str) {
                     for (target, out_msg) in out {
                         let _ = reg.send_to(target.as_str(), &out_msg);
                     }
+                    continue;
+                }
+                #[cfg(feature = "bus")]
+                if let Some(out) = bus_bridge.handle_inbound(
+                    peer_id,
+                    msg,
+                    &*reg,
+                    &bus_directory,
+                    super::epoch_ms(),
+                ) {
+                    send_bus_out(&reg, None, out);
                     continue;
                 }
                 match msg.msg_type {
@@ -1618,6 +1677,12 @@ fn run_connect_loop(registry: &Arc<Mutex<PeerRegistry>>, identity: &str) {
                 let _ = reg.send_to(target.as_str(), &sync_msg);
             }
 
+            #[cfg(feature = "bus")]
+            {
+                let out = bus_bridge.flush_if_due(std::time::Instant::now(), &*reg);
+                send_bus_out(&reg, None, out);
+            }
+
             let events = reg.tick(identity.as_str(), Some(local_feed.sessions()));
             for event in events {
                 match event {
@@ -1644,6 +1709,36 @@ fn run_connect_loop(registry: &Arc<Mutex<PeerRegistry>>, identity: &str) {
         }
     }
     println!("\nDisconnected.");
+}
+
+/// Send what the bus bridge produced. An answer to a sender goes back on its
+/// one-shot link when there is one, with the registry as the fallback, as a
+/// lease answer does. `replies` is `None` in a loop with no listener.
+#[cfg(feature = "bus")]
+fn send_bus_out(
+    reg: &PeerRegistry,
+    replies: Option<&super::transient::TransientReplies>,
+    out: Vec<super::busfwd::Out>,
+) {
+    for item in out {
+        let (to, msg, request) = match item {
+            super::busfwd::Out::Reply(to, request, msg) => (to, msg, Some(request)),
+            super::busfwd::Out::Link(to, msg) => (to, msg, None),
+        };
+        let sent = match (replies, request) {
+            (Some(r), Some(request)) => r
+                .reply(&to, &request, &msg)
+                .or_else(|_| reg.send_to(to.as_str(), &msg)),
+            _ => reg.send_to(to.as_str(), &msg),
+        };
+        if let Err(e) = sent {
+            println!(
+                "[{}] could not send {:?} to {to}: {e}",
+                crate::logger::timestamp_now(),
+                msg.msg_type
+            );
+        }
+    }
 }
 
 /// Try to connect using a specific PSK. Returns Ok(registry) on success.
@@ -2058,9 +2153,14 @@ fn cmd_send_session(
             .map(|c| c.finish_sending(budget));
 
         // Wait for the receiver to say where it landed (#511). It answers on
-        // this same connection and writes the ack *before* dropping its
-        // handle, so the ack is queued ahead of the EOF that ends our reader
-        // — by the time the drain above returns, it is normally already here.
+        // this same connection. It keeps its reply handle open after its
+        // reader sees our half-close, and closes it only after it writes the
+        // ack, so the ack is queued ahead of the EOF that ends our reader. By
+        // the time the drain above returns, the ack is normally already here.
+        // A receiver that cannot place a chunk closes the connection at once,
+        // so the drain returns and no ack comes. A receiver that never reads
+        // the last chunk closes it 30 s after its reader ended, so the drain
+        // above can time out first.
         //
         // An ack is a stronger signal than the drain: it means placed and
         // resumable, not merely read off the socket. So it is checked even

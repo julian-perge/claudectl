@@ -651,7 +651,7 @@ mod tests {
         BufReader::new(std::io::Cursor::new(bytes))
     }
 
-    const FUTURE_FRAME: &str = r#"{"id":"1","msg_type":"bus_forward","from_peer":"newer","timestamp":0,"payload":{"to":"x"}}"#;
+    const FUTURE_FRAME: &str = r#"{"id":"1","msg_type":"from_the_future","from_peer":"newer","timestamp":0,"payload":{"to":"x"}}"#;
     const HEARTBEAT_FRAME: &str =
         r#"{"id":"2","msg_type":"heartbeat","from_peer":"newer","timestamp":0,"payload":{}}"#;
 
@@ -720,6 +720,8 @@ mod tests {
             LeaseRelease,
             LeaseList,
             LeaseResult,
+            BusForward,
+            BusForwardResult,
         ];
         for t in all {
             match t {
@@ -727,7 +729,7 @@ mod tests {
                 | TaskStatus | TaskHandoff | TaskInterrupt | KnowledgeSync | KnowledgeRequest
                 | KnowledgeSnapshot | HiveJoinRequest | HiveJoinResult | KnowledgeRejected
                 | SessionTransfer | SessionReceived | LeaseClaim | LeaseRelease | LeaseList
-                | LeaseResult => {}
+                | LeaseResult | BusForward | BusForwardResult => {}
                 Unknown => unreachable!("never sent"),
             }
             let msg = RelayMessage {

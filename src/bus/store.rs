@@ -170,7 +170,37 @@ fn migrate(conn: &Connection) -> Result<(), rusqlite::Error> {
     // supervisor can refuse to forward beyond `policy::DEFAULT_MAX_HOPS`.
     // Existing rows default to 0; new rows inherit `parent_hop + 1` when
     // they're a forward.
-    add_column_if_missing(conn, "messages", "hop_count", "INTEGER NOT NULL DEFAULT 0")
+    add_column_if_missing(conn, "messages", "hop_count", "INTEGER NOT NULL DEFAULT 0")?;
+    // The bus between machines (#528). `origin_id` names a message that came
+    // from another machine, so a resent forward is stored once. The hub
+    // keeps the messages it could not pass on yet in `forwards`. Both live
+    // here and not in coord.db, because coord.db has a schema version gate
+    // and a new table there would lock out an older binary.
+    add_column_if_missing(conn, "messages", "origin_id", "TEXT")?;
+    conn.execute_batch(
+        "
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_msg_origin
+            ON messages(origin_id) WHERE origin_id IS NOT NULL;
+
+        CREATE TABLE IF NOT EXISTS forwards (
+            origin_peer   TEXT NOT NULL,
+            forward_id    TEXT NOT NULL,
+            target_peer   TEXT NOT NULL,
+            target_role   TEXT NOT NULL,
+            sender_role   TEXT,
+            subject       TEXT NOT NULL,
+            msg_type      TEXT NOT NULL,
+            thread_id     TEXT,
+            body          TEXT NOT NULL,
+            priority      TEXT NOT NULL,
+            hop_count     INTEGER NOT NULL,
+            created_ms    INTEGER NOT NULL,
+            last_sent_ms  INTEGER,
+            PRIMARY KEY (origin_peer, forward_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_forwards_target ON forwards(target_peer);
+        ",
+    )
 }
 
 // ---------------- Roles ------------------------------------------------------
@@ -303,10 +333,19 @@ fn add_column_if_missing(
             return Ok(());
         }
     }
-    conn.execute_batch(&format!(
+    match conn.execute_batch(&format!(
         "ALTER TABLE {table} ADD COLUMN {column} {type_decl}"
-    ))?;
-    Ok(())
+    )) {
+        Ok(()) => Ok(()),
+        // Two processes can open a new bus.db at once, and both see the
+        // column missing. The second ALTER then fails, but the column exists.
+        Err(e) if is_duplicate_column(&e) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn is_duplicate_column(e: &rusqlite::Error) -> bool {
+    e.to_string().contains("duplicate column name")
 }
 
 // ---------------- Messages ---------------------------------------------------
@@ -813,6 +852,15 @@ mod tests {
         // Peek after drain is also empty.
         let peeked3 = peek_inbox(&conn, "impl", None).unwrap();
         assert!(peeked3.is_empty());
+    }
+
+    #[test]
+    fn the_error_for_a_column_another_process_added_is_recognised() {
+        let conn = open_memory();
+        let err = conn
+            .execute_batch("ALTER TABLE messages ADD COLUMN hop_count INTEGER")
+            .unwrap_err();
+        assert!(is_duplicate_column(&err), "{err}");
     }
 
     #[test]
