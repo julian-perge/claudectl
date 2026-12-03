@@ -125,7 +125,8 @@ pub trait Authority {
         resource: &str,
         reason: &str,
     ) -> Result<ClaimReply, CallError>;
-    /// `Ok` when the lease is released or was already gone.
+    /// `Ok` when the authority answered that the lease is released, was
+    /// already gone, or is not this session's.
     fn release(&self, lease_id: &str, session: &str) -> Result<(), CallError>;
     fn list(&self) -> Result<Vec<FleetLease>, CallError>;
 }
@@ -1191,13 +1192,65 @@ pub fn end(input: &Value, ctx: &Ctx, start_worker: impl FnOnce(&str) -> std::io:
 /// state file, because a hook killed before it saved can leave a granted lease
 /// that no file records.
 pub fn end_worker(session: &str, ctx: &Ctx) {
+    end_worker_with(session, ctx, &std::thread::sleep);
+}
+
+/// `end_worker` with the wait between tries given, so that tests do not
+/// sleep.
+fn end_worker_with(session: &str, ctx: &Ctx, sleep: &dyn Fn(Duration)) {
     if !valid_session(session) {
         return;
     }
     remove_state(&ctx.state_dir, session);
-    if let Some(authority) = ctx.authority {
-        release_resources(authority, session, None, ctx);
+    let Some(authority) = ctx.authority else {
+        return;
+    };
+    let Some(leases) = with_retries(ctx, sleep, || authority.list()) else {
+        return;
+    };
+    for lease in leases
+        .iter()
+        .filter(|l| l.owner.split_once('@').map(|(s, _)| s) == Some(session))
+    {
+        with_retries(ctx, sleep, || authority.release(&lease.id, session));
     }
+}
+
+/// Call `call` until it gets an answer or `ctx` has no time left for another
+/// try. The end worker uses it because the authority keeps one reply handle
+/// per peer: when another process on this machine asks at the same moment,
+/// both requests can lose their answers, several times in a row.
+fn with_retries<T>(
+    ctx: &Ctx,
+    sleep: &dyn Fn(Duration),
+    mut call: impl FnMut() -> Result<T, CallError>,
+) -> Option<T> {
+    let mut tries: u32 = 0;
+    loop {
+        if !ctx.has_time_for_a_call() {
+            return None;
+        }
+        if let Ok(answer) = call() {
+            return Some(answer);
+        }
+        sleep(retry_delay(tries, jitter_millis()));
+        tries += 1;
+    }
+}
+
+/// The wait after try `tries` (from 0): 1 s, 2 s, 4 s, then 5 s, plus
+/// `jitter_ms`. The jitter keeps two processes that failed together from
+/// asking again together.
+fn retry_delay(tries: u32, jitter_ms: u64) -> Duration {
+    let base_ms = 1000u64.saturating_mul(1 << tries.min(3)).min(5000);
+    Duration::from_millis(base_ms + jitter_ms)
+}
+
+/// 0 to 499 ms.
+fn jitter_millis() -> u64 {
+    let mut bytes = [0u8; 2];
+    let _ = claudectl_core::sys::fill_random(&mut bytes);
+    u64::from(u16::from_le_bytes(bytes)) % 500
 }
 
 /// Start `claudectl coord lease-hook end-worker <session>` as a process that
@@ -1414,7 +1467,7 @@ mod relay_authority {
                 }),
             )?;
             match reply["outcome"].as_str().unwrap_or("") {
-                "released" | "not_found" | "not_active" => Ok(()),
+                "released" | "not_found" | "not_active" | "not_owner" => Ok(()),
                 other => Err(CallError::Unreachable(other.to_string())),
             }
         }
@@ -1692,6 +1745,19 @@ mod tests {
         down: bool,
         /// Every claim is sent and gets no answer.
         silent: bool,
+        /// How many list and release calls still get no answer.
+        unanswered: RefCell<u32>,
+    }
+
+    impl Fake {
+        fn answers(&self) -> Result<(), CallError> {
+            let mut left = self.unanswered.borrow_mut();
+            if *left > 0 {
+                *left -= 1;
+                return Err(CallError::NoAnswer);
+            }
+            Ok(())
+        }
     }
 
     impl Authority for Fake {
@@ -1729,6 +1795,7 @@ mod tests {
         }
 
         fn release(&self, lease_id: &str, _session: &str) -> Result<(), CallError> {
+            self.answers()?;
             self.leases.borrow_mut().retain(|l| l.id != lease_id);
             self.released.borrow_mut().push(lease_id.to_string());
             Ok(())
@@ -1738,6 +1805,7 @@ mod tests {
             if self.down {
                 return Err(CallError::Unreachable("down".into()));
             }
+            self.answers()?;
             Ok(self.leases.borrow().clone())
         }
     }
@@ -2465,5 +2533,53 @@ mod tests {
                 std::fs::canonicalize(&repo).unwrap()
             );
         }
+    }
+
+    #[test]
+    fn the_end_worker_retries_until_the_authority_answers() {
+        let state = tempfile::tempdir().unwrap();
+        let fake = Fake {
+            unanswered: RefCell::new(5),
+            ..Fake::default()
+        };
+        fake.leases.borrow_mut().extend([
+            FleetLease {
+                id: "l1".into(),
+                owner: "s1@pc".into(),
+                resource: "r/sdk/".into(),
+            },
+            FleetLease {
+                id: "l2".into(),
+                owner: "s1@pc".into(),
+                resource: "r/gen/".into(),
+            },
+        ]);
+        let waits = RefCell::new(Vec::new());
+        end_worker_with("s1", &ctx(state.path(), 1_000, Some(&fake)), &|d| {
+            waits.borrow_mut().push(d)
+        });
+        assert_eq!(*fake.released.borrow(), vec!["l1", "l2"]);
+        assert_eq!(waits.borrow().len(), 5);
+    }
+
+    #[test]
+    fn the_end_worker_stops_at_its_deadline() {
+        let state = tempfile::tempdir().unwrap();
+        let fake = Fake {
+            unanswered: RefCell::new(u32::MAX),
+            ..Fake::default()
+        };
+        let mut c = ctx(state.path(), 1_000, Some(&fake));
+        c.deadline = Instant::now() + CALL_BUDGET + Duration::from_millis(200);
+        end_worker_with("s1", &c, &std::thread::sleep);
+        assert!(fake.released.borrow().is_empty());
+    }
+
+    #[test]
+    fn the_retry_wait_doubles_to_a_cap_of_5_s_plus_jitter() {
+        let secs: Vec<u64> = (0..6).map(|t| retry_delay(t, 0).as_secs()).collect();
+        assert_eq!(secs, vec![1, 2, 4, 5, 5, 5]);
+        assert_eq!(retry_delay(0, 250), Duration::from_millis(1250));
+        assert!(jitter_millis() < 500);
     }
 }
