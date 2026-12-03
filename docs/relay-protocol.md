@@ -290,11 +290,11 @@ Sent only on a link that agreed `bus-forward`. A sender that finds the hub witho
 
 **The hub.**
 - One peer, named by `[relay] lease_authority` on every machine, passes bus messages on. It is the lease authority too.
-- A sender gives it a `bus_forward` on a one-shot dial, and the hub answers with a `bus_forward_result` on the same connection.
+- A sender gives it a `bus_forward` on a one-shot dial, and the hub answers with a `bus_forward_result` on the same connection. The listener keeps one reply handle per one-shot connection, so two senders on one machine each get their own answer.
 - The hub sends the message to the target over its lasting link, at once when the target is connected and otherwise from its queue (the `forwards` table in its `bus.db`). Every 5 s it sends each queued row whose target is connected and that it did not send in the last 60 s. It deletes a row when the target acknowledges it, or 7 days after it was queued.
-- `origin_peer` is the id the hub authenticated, never one read from the sender's payload. The hub refuses a sender that is a hive member with read access only.
+- `origin_peer` is the id the hub authenticated, never one read from the sender's payload. The hub refuses a sender that is a hive member with read access only, and a `to_peer` name that more than one hive member has.
 
-**The target** takes a `bus_forward` only from its own `lease_authority`. It stores the message in its `bus.db` with hop count `hop + 1`, as `<origin_peer>/<forward_id>`, so a second copy is not stored. It answers the hub with a `bus_forward_result`. When its store fails, it does not answer, and the hub sends again.
+**The target** takes a `bus_forward` only from its own `lease_authority`. To any other peer it answers `wrong_hub`, and the hub keeps the row and sends it again. It stores the message in its `bus.db` with hop count `hop + 1`, as `<origin_peer>/<forward_id>`, so a second copy is not stored. It answers the hub with a `bus_forward_result`. When its store fails, it does not answer, and the hub sends again.
 
 ### `bus_forward` (sender → hub, one-shot; hub → target, over the link)
 
@@ -304,11 +304,11 @@ Sent only on a link that agreed `bus-forward`. A sender that finds the hub witho
 | `to_role` | string | yes | The role on the target. ≤ 128 bytes, no control characters, not a reserved role |
 | `to_peer` | string | yes | From the sender: a peer id or a hive member's name. From the hub: the target's peer id |
 | `origin_peer` | string | hub only | The sender's peer id |
-| `sender_role` | string | no | ≤ 128 bytes. The target stores it as `<sender_role>@<origin_peer>` |
+| `sender_role` | string | no | ≤ 128 bytes. The target stores it as `<sender_role>@<origin_peer>`, or `anonymous@<origin_peer>` when it is absent |
 | `subject`, `msg_type`, `body` | string | yes | The bus policy: subject grammar, ≤ 256 bytes; type allowlist; body ≤ 8192 bytes |
 | `priority` | string | no | `high`, `normal` (default) or `low` |
 | `thread_id` | string | no | ≤ 128 bytes |
-| `hop` | u64 | yes | The hop count on the sending machine, ≤ 8 |
+| `hop` | u64 | yes | The hop count on the sending machine, ≤ 7, because the target stores `hop + 1` and the cap is 8 |
 
 ### `bus_forward_result` (hub → sender; target → hub)
 
@@ -316,5 +316,5 @@ Sent only on a link that agreed `bus-forward`. A sender that finds the hub witho
 | --- | --- | --- |
 | `forward_id` | string | From the forward |
 | `origin_peer` | string | From the target only: the forward's `origin_peer` |
-| `outcome` | string | From the hub: `sent`, `queued`, `delivered` (the target is the hub), `unsupported`, `unknown_peer` or `refused`. From the target: `delivered`, `duplicate` or `refused` |
+| `outcome` | string | From the hub: `sent`, `queued`, `delivered` (the target is the hub), `unsupported`, `unknown_peer` or `refused`. From the target: `delivered`, `duplicate`, `refused` or `wrong_hub` (the target's `lease_authority` names another peer or none; the hub keeps the row) |
 | `reason` | string | With `unsupported` and `refused` |
