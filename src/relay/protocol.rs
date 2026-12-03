@@ -651,7 +651,7 @@ mod tests {
         BufReader::new(std::io::Cursor::new(bytes))
     }
 
-    const FUTURE_FRAME: &str = r#"{"id":"1","msg_type":"bus_forward","from_peer":"newer","timestamp":0,"payload":{"to":"x"}}"#;
+    const FUTURE_FRAME: &str = r#"{"id":"1","msg_type":"from_the_future","from_peer":"newer","timestamp":0,"payload":{"to":"x"}}"#;
     const HEARTBEAT_FRAME: &str =
         r#"{"id":"2","msg_type":"heartbeat","from_peer":"newer","timestamp":0,"payload":{}}"#;
 
