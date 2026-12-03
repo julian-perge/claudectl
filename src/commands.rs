@@ -841,7 +841,7 @@ pub(crate) fn print_budget_check(pid: u32, budget: Option<f64>) -> io::Result<()
             "claudectl: session cost (${:.2}) exceeds budget (${:.2})",
             session.cost_usd, budget
         );
-        let verdict = serde_json::json!({ "decision": "deny", "reason": reason });
+        let verdict = serde_json::json!({ "decision": "block", "reason": reason });
         println!("{verdict}");
     } else {
         println!("{{}}");

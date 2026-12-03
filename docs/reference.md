@@ -497,7 +497,7 @@ claudectl includes a Claude Code plugin in `claude-plugin/` that integrates the 
 3. Calls `claudectl --brain --brain-query --tool <name> --tool-input <input>`
 4. claudectl checks static deny/approve rules first (instant, no LLM)
 5. If no rule matches, queries the local LLM brain
-6. Returns `{"decision":"approve"}` or `{"decision":"deny","reason":"..."}` to Claude Code
+6. Returns `{"decision":"approve"}`, or `{"decision":"block","reason":"..."}` with `hookSpecificOutput.permissionDecision` set to `"deny"`, to Claude Code
 
 In `on` mode, low-confidence brain approvals fall through to normal permission prompts. In `auto` mode, all brain approvals execute.
 

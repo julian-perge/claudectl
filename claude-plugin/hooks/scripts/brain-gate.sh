@@ -6,7 +6,7 @@
 #   {"tool_name": "Bash", "tool_input": {"command": "rm -rf /"}}
 #
 # Emits a hook response on stdout. For denies we emit both the legacy
-# `{"decision":"deny","reason":...}` field (for older Claude Code) and a
+# `{"decision":"block","reason":...}` fields (for older Claude Code) and a
 # `hookSpecificOutput` envelope with `continueOnBlock:true` plus the brain's
 # reasoning as `systemMessage` / `permissionDecisionReason`, so newer runtimes
 # surface *why* the brain blocked into Claude's next turn (#249).
@@ -118,7 +118,8 @@ emit_deny() {
     # Emit both the legacy `decision`/`reason` (for older Claude Code) and the
     # new `hookSpecificOutput.continueOnBlock` envelope (#249) so the brain's
     # reasoning surfaces back into Claude's next turn instead of just stopping
-    # the call.
+    # the call. The legacy `decision` accepts only "approve" or "block": Claude
+    # Code rejects the whole output for any other value, "deny" included.
     local reasoning="$1"
     local sysmsg="claudectl brain blocked this call: $reasoning"
     if command -v jq &>/dev/null; then
@@ -127,7 +128,7 @@ emit_deny() {
             --arg dr "$reasoning" \
             --arg sm "$sysmsg" \
             '{
-                decision: "deny",
+                decision: "block",
                 reason: $r,
                 hookSpecificOutput: {
                     hookEventName: "PreToolUse",
@@ -141,7 +142,7 @@ emit_deny() {
         local er em
         er=$(json_escape "$reasoning")
         em=$(json_escape "$sysmsg")
-        printf '{"decision":"deny","reason":"claudectl: %s","hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"%s","continueOnBlock":true,"systemMessage":"%s"}}\n' "$er" "$er" "$em"
+        printf '{"decision":"block","reason":"claudectl: %s","hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"%s","continueOnBlock":true,"systemMessage":"%s"}}\n' "$er" "$er" "$em"
     fi
 }
 
