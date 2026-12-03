@@ -378,7 +378,7 @@ fn dispatch_send(
                 Some(local_name.as_str())
             }
             crate::relay::busfwd::Plan::Remote(addr) => {
-                let handed = crate::relay::busfwd::send(
+                let delivery = crate::relay::busfwd::send_or_keep(
                     &addr,
                     &crate::relay::busfwd::Outgoing {
                         subject,
@@ -390,21 +390,18 @@ fn dispatch_send(
                         hop: 1,
                     },
                 )?;
-                if let Some(w) = handed.warning(&addr) {
-                    eprintln!("warning: {w}");
-                }
-                match handed.outcome {
-                    crate::relay::busfwd::Outcome::UnknownPeer => Some(address),
-                    crate::relay::busfwd::Outcome::Refused(r) => {
-                        return Err(format!(
-                            "the bus hub {} refused the message: {r}",
-                            handed.hub
-                        ));
+                match delivery {
+                    crate::relay::busfwd::Delivery::KeepLocal { warning } => {
+                        eprintln!("warning: {warning}");
+                        Some(address)
                     }
-                    outcome => {
+                    crate::relay::busfwd::Delivery::Handed { handed, warning } => {
+                        if let Some(w) = warning {
+                            eprintln!("warning: {w}");
+                        }
                         println!(
                             "{} {} -> {addr} via {}",
-                            outcome.as_str(),
+                            handed.outcome.as_str(),
                             handed.forward_id,
                             handed.hub
                         );

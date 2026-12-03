@@ -374,15 +374,20 @@ fn handle_incoming(
     // that stays at `sent`.
     // The reply goes out on the same connection, so in the same framing.
     let framing = protocol::Framing::for_link(&features);
-    if transient {
+    let tx = if transient {
         match stream.try_clone() {
-            Ok(back_channel) => replies.remember(&peer_id, back_channel, framing),
-            Err(e) => crate::logger::log(
-                "RELAY",
-                &format!("delivery from {peer_id}: cannot keep a reply handle: {e}"),
-            ),
+            Ok(back_channel) => replies.remember(back_channel, framing, tx),
+            Err(e) => {
+                crate::logger::log(
+                    "RELAY",
+                    &format!("delivery from {peer_id}: cannot keep a reply handle: {e}"),
+                );
+                tx
+            }
         }
-    }
+    } else {
+        tx
+    };
 
     let conn = PeerConnection::from_authenticated_with(peer_id.clone(), stream, tx, features);
     if transient {

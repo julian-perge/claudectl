@@ -10,9 +10,10 @@
 //!   one-shot dial, and the authority answers on the same connection with a
 //!   `lease_result`. All four are sent only on a link that agreed
 //!   `lease-fleet`.
-//! - `--wait` is a poll, not a held connection: the authority keeps one reply
-//!   handle per peer, so two held requests from one machine would clobber each
-//!   other. The first poll joins the queue and gets a waiter id; later polls
+//! - `--wait` is a poll, not a held connection: an authority older than the
+//!   per-connection reply handles in `transient.rs` keeps one reply handle per
+//!   peer, so two held requests from one machine would clobber each other
+//!   there. The first poll joins the queue and gets a waiter id; later polls
 //!   present it.
 //! - Renewal needs no message. The authority renews a fleet lease while the
 //!   owning peer's heartbeat lists the session as running. A session that
@@ -419,9 +420,10 @@ pub fn is_request(t: MessageType) -> bool {
 // ── The requester ───────────────────────────────────────────────────────
 
 /// Send one request to the authority and wait up to `answer_timeout` for its
-/// answer. Sent up to `attempts` times when no answer comes: the authority
-/// keeps one reply handle per peer, so a concurrent request from this machine
-/// can take ours, and a retry is safe because a claim names its lease id. The
+/// answer. Sent up to `attempts` times when no answer comes: an older
+/// authority keeps one reply handle per peer, so a concurrent request from
+/// this machine can take ours there, and a retry is safe because a claim
+/// names its lease id. The
 /// CLI uses `REQUEST_ATTEMPTS` and `REQUEST_TIMEOUT`; the lease hook uses less,
 /// because it runs inside a tool call.
 ///

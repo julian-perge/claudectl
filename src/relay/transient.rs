@@ -20,28 +20,43 @@
 
 use std::collections::HashMap;
 use std::net::TcpStream;
+use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 
 use super::protocol::{self, Framing};
 use super::{PeerId, RelayMessage};
 
-/// Write handles for in-flight one-shot deliveries, keyed by the peer that
-/// dialled. Cloneable; every clone shares the one map.
+/// Write handles for in-flight one-shot deliveries, one per connection.
+/// Cloneable; every clone shares the one map.
 ///
-/// **Lifetime.** An entry is removed when it is used. A transient connection
-/// that delivers something needing no acknowledgement — a delegated task, say
-/// — leaves its entry until that peer's next delivery replaces it, so the map
-/// is bounded by the number of distinct peers and holds at most one stale
-/// handle each. That is a small, fixed number of file descriptors rather than
-/// unbounded growth, which is why there is no reaper here: a `forget` with no
-/// caller is the kind of item the #465 audit deleted, and the reader thread
-/// that would be the natural caller lives inside `PeerConnection` and knows
-/// nothing about replies.
+/// A reply names the message it answers, by the peer it came from and its
+/// message id, and goes back on the connection that message arrived on. Two
+/// one-shot dials from one machine at the same time, such as a bus forward
+/// and a lease request, therefore each get their own answer.
+///
+/// **Lifetime.** A connection's entry is removed when a reply uses it, and
+/// when its reader reaches the end of the connection, so the map holds only
+/// connections that are still open.
 #[derive(Clone, Default)]
 pub struct TransientReplies {
+    inner: Arc<Mutex<Handles>>,
+}
+
+#[derive(Default)]
+struct Handles {
+    next_id: u64,
     /// Each handle with the framing its connection agreed (#562): a reply in
     /// the wrong framing is garbage to the reader waiting on the other end.
-    inner: Arc<Mutex<HashMap<String, (TcpStream, Framing)>>>,
+    conns: HashMap<u64, (TcpStream, Framing)>,
+    /// Which connection each message arrived on, keyed by peer and message id.
+    arrived_on: HashMap<(String, String), u64>,
+}
+
+impl Handles {
+    fn close(&mut self, conn: u64) {
+        self.conns.remove(&conn);
+        self.arrived_on.retain(|_, c| *c != conn);
+    }
 }
 
 impl TransientReplies {
@@ -49,39 +64,69 @@ impl TransientReplies {
         Self::default()
     }
 
-    /// Remember how to answer `peer` for the life of this connection.
-    ///
-    /// A second delivery from the same peer replaces the first. Two concurrent
-    /// one-shot sends from one peer would therefore leave the earlier
-    /// unanswerable — acceptable because an ack names its session id, so a
-    /// sender can tell the difference, and because the alternative is keying
-    /// on something the message channel does not carry.
-    pub fn remember(&self, peer: &PeerId, stream: TcpStream, framing: Framing) {
-        if let Ok(mut map) = self.inner.lock() {
-            map.insert(peer.as_str().to_string(), (stream, framing));
-        }
+    /// Keep a reply handle for one connection, and return the sender its
+    /// reader must write to. Every message passes through here on its way to
+    /// `forward_to`, which records the connection it came on. When the reader
+    /// stops, the handle is dropped.
+    pub fn remember(
+        &self,
+        stream: TcpStream,
+        framing: Framing,
+        forward_to: Sender<(PeerId, RelayMessage)>,
+    ) -> Sender<(PeerId, RelayMessage)> {
+        let conn = match self.inner.lock() {
+            Ok(mut h) => {
+                h.next_id += 1;
+                let id = h.next_id;
+                h.conns.insert(id, (stream, framing));
+                id
+            }
+            Err(_) => return forward_to,
+        };
+        let (tx, rx) = channel::<(PeerId, RelayMessage)>();
+        let inner = Arc::clone(&self.inner);
+        std::thread::spawn(move || {
+            for (peer, msg) in rx {
+                if let Ok(mut h) = inner.lock() {
+                    h.arrived_on
+                        .insert((peer.as_str().to_string(), msg.id.clone()), conn);
+                }
+                if forward_to.send((peer, msg)).is_err() {
+                    break;
+                }
+            }
+            if let Ok(mut h) = inner.lock() {
+                h.close(conn);
+            }
+        });
+        tx
     }
 
-    /// Answer `peer` and drop the handle, whether or not the write worked.
+    /// Answer the message `request_id` from `peer` on the connection it came
+    /// on, and drop that connection's handle, whether or not the write worked.
     ///
     /// Taking the handle out first means a dead socket is removed rather than
     /// retried: an `EPIPE` from a stale handle reads exactly like "the peer is
-    /// gone", and keeping it would make the next delivery's ack fail for the
-    /// previous connection's reason.
-    pub fn reply(&self, peer: &PeerId, msg: &RelayMessage) -> Result<(), String> {
-        let Some((mut stream, framing)) = self.take(peer) else {
+    /// gone".
+    pub fn reply(&self, peer: &PeerId, request_id: &str, msg: &RelayMessage) -> Result<(), String> {
+        let Some((mut stream, framing)) = self.take(peer, request_id) else {
             return Err(format!("no open one-shot connection from {peer}"));
         };
         protocol::write_frame(&mut stream, msg, framing).map_err(|e| e.to_string())
     }
 
-    fn take(&self, peer: &PeerId) -> Option<(TcpStream, Framing)> {
-        self.inner.lock().ok()?.remove(peer.as_str())
+    fn take(&self, peer: &PeerId, request_id: &str) -> Option<(TcpStream, Framing)> {
+        let mut h = self.inner.lock().ok()?;
+        let key = (peer.as_str().to_string(), request_id.to_string());
+        let conn = h.arrived_on.get(&key).copied()?;
+        let handle = h.conns.remove(&conn);
+        h.close(conn);
+        handle
     }
 
     #[cfg(test)]
     fn len(&self) -> usize {
-        self.inner.lock().map(|m| m.len()).unwrap_or(0)
+        self.inner.lock().map(|h| h.conns.len()).unwrap_or(0)
     }
 }
 
@@ -101,36 +146,74 @@ mod tests {
         client
     }
 
-    #[test]
-    fn a_remembered_handle_is_taken_once() {
-        let replies = TransientReplies::new();
-        let peer = PeerId("sender-1".into());
-        replies.remember(&peer, a_socket(), Framing::Lines);
-        assert_eq!(replies.len(), 1);
+    fn delivered(
+        replies: &TransientReplies,
+        peer: &PeerId,
+        id: &str,
+    ) -> std::sync::mpsc::Receiver<(PeerId, RelayMessage)> {
+        let (out, rx) = channel();
+        let tx = replies.remember(a_socket(), Framing::Lines, out);
+        tx.send((peer.clone(), message(id))).unwrap();
+        // Keep the reader's side open, as a live connection would.
+        std::mem::forget(tx);
+        rx.recv().unwrap();
+        rx
+    }
 
-        // The first reply consumes the handle; a second has nothing to use,
-        // which is what stops a stale socket being retried.
-        let msg = super::super::transfer::build_received_message(
+    fn message(id: &str) -> RelayMessage {
+        let mut m = super::super::transfer::build_received_message(
             "sess-1",
             std::path::Path::new("/tmp/sess-1.jsonl"),
             "/tmp",
             "receiver",
         );
-        let _ = replies.reply(&peer, &msg);
-        assert_eq!(replies.len(), 0);
+        m.id = id.to_string();
+        m
+    }
 
-        let err = replies.reply(&peer, &msg).expect_err("nothing left to use");
+    #[test]
+    fn a_remembered_handle_is_taken_once() {
+        let replies = TransientReplies::new();
+        let peer = PeerId("sender-1".into());
+        let _rx = delivered(&replies, &peer, "m1");
+        assert_eq!(replies.len(), 1);
+
+        // The first reply consumes the handle; a second has nothing to use,
+        // which is what stops a stale socket being retried.
+        let _ = replies.reply(&peer, "m1", &message("r"));
+        assert_eq!(replies.len(), 0);
+        let err = replies
+            .reply(&peer, "m1", &message("r"))
+            .expect_err("nothing left to use");
         assert!(err.contains("no open one-shot connection"), "got: {err}");
     }
 
-    /// Two deliveries from one peer: the second handle replaces the first, so
-    /// the map cannot grow without bound for a peer that keeps sending.
+    /// Two one-shot dials from one peer at once: each keeps its own handle,
+    /// and a reply goes to the connection its request came on.
     #[test]
-    fn a_second_delivery_from_one_peer_replaces_the_first() {
+    fn two_deliveries_from_one_peer_each_get_their_own_handle() {
         let replies = TransientReplies::new();
         let peer = PeerId("sender-3".into());
-        replies.remember(&peer, a_socket(), Framing::Lines);
-        replies.remember(&peer, a_socket(), Framing::Lines);
+        let _a = delivered(&replies, &peer, "lease-req");
+        let _b = delivered(&replies, &peer, "bus-fwd");
+        assert_eq!(replies.len(), 2);
+        replies.reply(&peer, "bus-fwd", &message("r1")).unwrap();
+        replies.reply(&peer, "lease-req", &message("r2")).unwrap();
+        assert_eq!(replies.len(), 0);
+    }
+
+    #[test]
+    fn a_closed_connection_drops_its_handle() {
+        let replies = TransientReplies::new();
+        let (out, rx) = channel();
+        let tx = replies.remember(a_socket(), Framing::Lines, out);
         assert_eq!(replies.len(), 1);
+        drop(tx);
+        drop(rx);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while replies.len() > 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(replies.len(), 0);
     }
 }

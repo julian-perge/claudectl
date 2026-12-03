@@ -1217,9 +1217,10 @@ fn end_worker_with(session: &str, ctx: &Ctx, sleep: &dyn Fn(Duration)) {
 }
 
 /// Call `call` until it gets an answer or `ctx` has no time left for another
-/// try. The end worker uses it because the authority keeps one reply handle
-/// per peer: when another process on this machine asks at the same moment,
-/// both requests can lose their answers, several times in a row.
+/// try. The end worker uses it because an authority older than the
+/// per-connection reply handles in `relay/transient.rs` keeps one reply
+/// handle per peer: when another process on this machine asks at the same
+/// moment, both requests can lose their answers, several times in a row.
 fn with_retries<T>(
     ctx: &Ctx,
     sleep: &dyn Fn(Duration),

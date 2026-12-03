@@ -715,7 +715,7 @@ fn cmd_serve(
                         lease_authority.answer(&from_peer, &msg, local_feed.sessions(), &reg);
                     let reply = super::lease::result_message(identity.as_str(), answer);
                     if let Err(e) = replies
-                        .reply(&from_peer, &reply)
+                        .reply(&from_peer, &msg.id, &reply)
                         .or_else(|_| reg.send_to(from_peer.as_str(), &reply))
                     {
                         println!(
@@ -914,7 +914,7 @@ fn cmd_serve(
                                                 identity.as_str(),
                                             );
                                             let sent_ack = replies
-                                                .reply(&from_peer, &ack)
+                                                .reply(&from_peer, &msg.id, &ack)
                                                 .or_else(|_| reg.send_to(from_peer.as_str(), &ack));
                                             if let Err(e) = sent_ack {
                                                 println!(
@@ -1716,13 +1716,13 @@ fn send_bus_out(
     out: Vec<super::busfwd::Out>,
 ) {
     for item in out {
-        let (to, msg, one_shot) = match item {
-            super::busfwd::Out::Reply(to, msg) => (to, msg, true),
-            super::busfwd::Out::Link(to, msg) => (to, msg, false),
+        let (to, msg, request) = match item {
+            super::busfwd::Out::Reply(to, request, msg) => (to, msg, Some(request)),
+            super::busfwd::Out::Link(to, msg) => (to, msg, None),
         };
-        let sent = match replies {
-            Some(r) if one_shot => r
-                .reply(&to, &msg)
+        let sent = match (replies, request) {
+            (Some(r), Some(request)) => r
+                .reply(&to, &request, &msg)
                 .or_else(|_| reg.send_to(to.as_str(), &msg)),
             _ => reg.send_to(to.as_str(), &msg),
         };

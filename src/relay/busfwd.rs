@@ -9,8 +9,7 @@
 //!   own. It dials the hub one-shot, sends `bus_forward`, and waits for one
 //!   `bus_forward_result`, the way a fleet lease request does. The sender
 //!   picks the forward id, so a retry after a lost answer finds the same row
-//!   on the hub. The hub keeps one reply handle per peer, so two senders on
-//!   one machine can take each other's answer, and the retry covers that.
+//!   on the hub.
 //! - The hub resolves the peer part, sends the message on at once when the
 //!   target is connected and agreed `bus-forward`, and otherwise keeps it in
 //!   the `forwards` table of its `bus.db`. A timer in `relay serve` sends
@@ -219,7 +218,7 @@ impl Forward {
         }
         let hop = p.get("hop").and_then(Value::as_u64).ok_or("missing hop")?;
         let hop = u32::try_from(hop).map_err(|_| "hop out of range".to_string())?;
-        policy::validate_hop_count(hop, DEFAULT_MAX_HOPS).map_err(|e| e.to_string())?;
+        check_hop(hop)?;
         Ok(Forward {
             forward_id,
             origin_peer,
@@ -234,6 +233,12 @@ impl Forward {
             hop,
         })
     }
+}
+
+/// The target stores a forward one hop further on, so a forward is refused
+/// wherever it is checked when that next hop would pass the cap.
+fn check_hop(hop: u32) -> Result<(), String> {
+    policy::validate_hop_count(hop.saturating_add(1), DEFAULT_MAX_HOPS).map_err(|e| e.to_string())
 }
 
 fn forward_id(raw: &str) -> Result<String, String> {
@@ -285,6 +290,11 @@ pub enum Outcome {
     UnknownPeer,
     /// Not delivered, and never will be. The reason says why.
     Refused(String),
+    /// The peer that answered does not take bus messages from the peer that
+    /// sent this one: its `lease_authority` names another peer or none. The
+    /// hub keeps the message and sends it again, so a fixed config within 7
+    /// days still gets it.
+    WrongHub(String),
 }
 
 impl Outcome {
@@ -297,12 +307,13 @@ impl Outcome {
             Outcome::Unsupported(_) => "unsupported",
             Outcome::UnknownPeer => "unknown_peer",
             Outcome::Refused(_) => "refused",
+            Outcome::WrongHub(_) => "wrong_hub",
         }
     }
 
     pub fn reason(&self) -> Option<&str> {
         match self {
-            Outcome::Unsupported(r) | Outcome::Refused(r) => Some(r),
+            Outcome::Unsupported(r) | Outcome::Refused(r) | Outcome::WrongHub(r) => Some(r),
             _ => None,
         }
     }
@@ -345,6 +356,7 @@ impl Outcome {
             "unsupported" => Outcome::Unsupported(reason()),
             "unknown_peer" => Outcome::UnknownPeer,
             "refused" => Outcome::Refused(reason()),
+            "wrong_hub" => Outcome::WrongHub(reason()),
             _ => return None,
         })
     }
@@ -403,9 +415,10 @@ impl Links for NoLinks {
 
 /// Who the hub knows. The files under `~/.claudectl` in production.
 pub trait Directory {
-    /// The peer id for a peer id or a hive member's name, or `None` when no
-    /// such peer is paired with this machine.
-    fn resolve(&self, name: &str) -> Option<String>;
+    /// The peer id for a peer id or a hive member's name. `Ok(None)` when no
+    /// such peer is paired with this machine, and an error when the name
+    /// belongs to more than one member.
+    fn resolve(&self, name: &str) -> Result<Option<String>, String>;
     /// Whether this peer is a hive member that may only read (`hive.read`).
     fn is_reader(&self, peer: &str) -> bool;
 }
@@ -416,6 +429,7 @@ pub struct LocalDirectory {
     me: String,
     #[cfg(feature = "hive")]
     roster: crate::hive::membership::Roster,
+    has_psk: fn(&str) -> bool,
 }
 
 impl LocalDirectory {
@@ -424,44 +438,59 @@ impl LocalDirectory {
             me: me.to_string(),
             #[cfg(feature = "hive")]
             roster: crate::hive::membership::Roster::local(),
+            has_psk: |peer| super::load_peer_psk(peer).is_some(),
         }
     }
 
     #[cfg(all(test, feature = "hive"))]
-    fn with_roster(me: &str, roster: crate::hive::membership::Roster) -> Self {
+    fn with_roster(
+        me: &str,
+        roster: crate::hive::membership::Roster,
+        has_psk: fn(&str) -> bool,
+    ) -> Self {
         LocalDirectory {
             me: me.to_string(),
             roster,
+            has_psk,
         }
     }
 
     fn is_paired(&self, peer: &str) -> bool {
-        peer == self.me || super::load_peer_psk(peer).is_some()
+        peer == self.me || (self.has_psk)(peer)
     }
 }
 
 impl Directory for LocalDirectory {
-    fn resolve(&self, name: &str) -> Option<String> {
+    fn resolve(&self, name: &str) -> Result<Option<String>, String> {
         if super::is_valid_peer_id(name) && self.is_paired(name) {
-            return Some(name.to_string());
+            return Ok(Some(name.to_string()));
         }
         #[cfg(feature = "hive")]
         {
-            // A member's name is the label it sent with its join request.
-            // The latest request of a current member wins.
-            let found = self
-                .roster
-                .list_requests()
+            // A member's name is the label of its latest join request. A
+            // member that asked again under another name has that name now.
+            let mut latest = std::collections::BTreeMap::new();
+            for r in self.roster.list_requests() {
+                latest.insert(r.peer_id, r.peer_label);
+            }
+            let found: Vec<String> = latest
                 .into_iter()
-                .rev()
-                .filter(|r| r.peer_label.as_deref() == Some(name))
-                .map(|r| r.peer_id)
-                .find(|p| self.roster.is_member(p) && self.is_paired(p));
-            if found.is_some() {
-                return found;
+                .filter(|(_, label)| label.as_deref() == Some(name))
+                .map(|(peer, _)| peer)
+                .filter(|p| self.roster.is_member(p) && self.is_paired(p))
+                .collect();
+            match found.as_slice() {
+                [] => {}
+                [one] => return Ok(Some(one.clone())),
+                many => {
+                    return Err(format!(
+                        "the name '{name}' belongs to more than one hive member ({}); address one by its peer id",
+                        many.join(", ")
+                    ));
+                }
             }
         }
-        None
+        Ok(None)
     }
 
     fn is_reader(&self, _peer: &str) -> bool {
@@ -501,8 +530,10 @@ pub fn hub_intake(
         Ok(f) => f,
         Err(e) => return (Outcome::Refused(e), None),
     };
-    let Some(target) = dir.resolve(&f.to_peer) else {
-        return (Outcome::UnknownPeer, None);
+    let target = match dir.resolve(&f.to_peer) {
+        Ok(Some(target)) => target,
+        Ok(None) => return (Outcome::UnknownPeer, None),
+        Err(e) => return (Outcome::Refused(e), None),
     };
     if target == me {
         let delivered = deliver(conn, origin, &f).unwrap_or_else(Outcome::Refused);
@@ -606,6 +637,12 @@ pub fn hub_ack(conn: &Connection, from: &str, payload: &Value) -> bool {
     let (Some(fid), Some(origin)) = (fid, origin) else {
         return false;
     };
+    if let Outcome::WrongHub(reason) = &outcome {
+        println!(
+            "[{}] bus hub: {from} did not take {origin}/{fid}, kept for a retry: {reason}",
+            crate::logger::timestamp_now()
+        );
+    }
     if !outcome.is_final() {
         return false;
     }
@@ -634,8 +671,8 @@ pub fn accept_delivery(
     payload: &Value,
 ) -> Option<Outcome> {
     if hub != Some(from) {
-        return Some(Outcome::Refused(format!(
-            "{from} is not the bus hub of {me}"
+        return Some(Outcome::WrongHub(format!(
+            "{from} is not the bus hub of {me}; set [relay] lease_authority = \"{from}\" on {me}"
         )));
     }
     let f = match Forward::from_payload(payload) {
@@ -661,14 +698,18 @@ fn deliver(conn: &Connection, origin: &str, f: &Forward) -> Result<Outcome, Stri
         return Ok(Outcome::Refused(e.to_string()));
     }
     let body = policy::sanitize_body(&f.body);
-    // The sender is written as `role@peer`, so a reply to it crosses back.
-    let sender = f.sender_role.as_ref().map(|r| format!("{r}@{origin}"));
+    // The sender is written as `role@peer`, so a reply to it crosses back. A
+    // message with no sender role still shows the machine it came from.
+    let sender = format!(
+        "{}@{origin}",
+        f.sender_role.as_deref().unwrap_or("anonymous")
+    );
     let stored = forwards::insert_forwarded(
         conn,
         &origin_id(origin, &f.forward_id),
         &f.subject,
         &f.msg_type,
-        sender.as_deref(),
+        Some(&sender),
         &f.to_role,
         f.thread_id.as_deref(),
         &body,
@@ -687,9 +728,9 @@ fn deliver(conn: &Connection, origin: &str, f: &Forward) -> Result<Outcome, Stri
 /// A message for the relay loop to send.
 #[derive(Debug)]
 pub enum Out {
-    /// An answer to a sender. It came on a one-shot link, so try that link
-    /// first and the registry after it.
-    Reply(PeerId, RelayMessage),
+    /// An answer to the message with this id. Try the one-shot link that
+    /// message came on first, and the registry after it.
+    Reply(PeerId, String, RelayMessage),
     /// A message for a lasting link in the registry.
     Link(PeerId, RelayMessage),
 }
@@ -773,7 +814,7 @@ impl Bridge {
                         MessageType::BusForwardResult,
                         outcome.to_payload(&fid, None),
                     );
-                    let mut out = vec![Out::Reply(from.clone(), reply)];
+                    let mut out = vec![Out::Reply(from.clone(), msg.id.clone(), reply)];
                     if let Some((target, fwd)) = onward {
                         out.push(Out::Link(target, fwd));
                     }
@@ -795,7 +836,7 @@ impl Bridge {
                         MessageType::BusForwardResult,
                         outcome.to_payload(&fid, origin.as_deref()),
                     );
-                    Some(vec![Out::Link(from.clone(), ack)])
+                    Some(vec![Out::Reply(from.clone(), msg.id.clone(), ack)])
                 }
             }
             MessageType::BusForwardResult => {
@@ -897,6 +938,8 @@ pub struct Handed {
     pub hub: String,
     pub forward_id: String,
     pub outcome: Outcome,
+    /// This machine is the hub, so the message went straight into its queue.
+    pub on_hub: bool,
 }
 
 impl Handed {
@@ -904,6 +947,10 @@ impl Handed {
     /// there is nothing to warn about.
     pub fn warning(&self, to: &Address) -> Option<String> {
         match &self.outcome {
+            Outcome::Queued if self.on_hub => Some(format!(
+                "queued on this machine, the bus hub; relay serve sends it to {} within 5 s once {} is connected, for up to 7 days",
+                to.peer, to.peer
+            )),
             Outcome::Queued => Some(format!(
                 "{} is not connected; the bus hub {} keeps the message for 7 days",
                 to.peer, self.hub
@@ -918,11 +965,36 @@ impl Handed {
     }
 }
 
+/// Why `send` did not get an answer from the hub.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SendError {
+    /// Nothing reached the hub: it is not paired, has no address, cannot be
+    /// reached, or runs a claudectl without `bus-forward`. The caller may
+    /// keep the message here as a local role, as before #528.
+    NotSent(String),
+    /// The message was refused before it was sent, or it was sent and no
+    /// answer came.
+    Failed(String),
+}
+
+impl std::fmt::Display for SendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SendError::NotSent(e) | SendError::Failed(e) => f.write_str(e),
+        }
+    }
+}
+
 /// Give one message to the hub and return its answer. On the hub itself the
-/// message goes straight into the queue, and `relay serve` sends it. This
-/// blocks for up to `REQUEST_ATTEMPTS` times `REQUEST_TIMEOUT`.
-pub fn send(to: &Address, msg: &Outgoing<'_>) -> Result<Handed, String> {
-    let hub = configured_hub().ok_or("cross-machine addresses need [relay] lease_authority")?;
+/// message goes straight into the queue, and `relay serve` sends it.
+/// Otherwise this blocks while it dials: for each of `REQUEST_ATTEMPTS`
+/// attempts, the connect and handshake to each known address of the hub,
+/// and then up to `REQUEST_TIMEOUT` for the answer.
+pub fn send(to: &Address, msg: &Outgoing<'_>) -> Result<Handed, SendError> {
+    check_hop(msg.hop).map_err(SendError::Failed)?;
+    let hub = configured_hub().ok_or_else(|| {
+        SendError::NotSent("cross-machine addresses need [relay] lease_authority".into())
+    })?;
     let me = super::load_or_create_identity();
     let forward = Forward {
         forward_id: crate::bus::store::gen_id("fwd"),
@@ -937,8 +1009,9 @@ pub fn send(to: &Address, msg: &Outgoing<'_>) -> Result<Handed, String> {
         thread_id: msg.thread_id.map(str::to_string),
         hop: msg.hop,
     };
-    let outcome = if hub == me.as_str() {
-        let conn = crate::bus::store::open()?;
+    let on_hub = hub == me.as_str();
+    let outcome = if on_hub {
+        let conn = crate::bus::store::open().map_err(SendError::Failed)?;
         let dir = LocalDirectory::new(me.as_str());
         hub_intake(
             &conn,
@@ -964,13 +1037,56 @@ pub fn send(to: &Address, msg: &Outgoing<'_>) -> Result<Handed, String> {
         hub,
         forward_id: forward.forward_id,
         outcome,
+        on_hub,
     })
+}
+
+/// What the sender does with a message for `role@peer` after asking the hub.
+#[derive(Debug, Clone)]
+pub enum Delivery {
+    /// The hub took it. `warning` is for the sender, when there is one.
+    Handed {
+        handed: Handed,
+        warning: Option<String>,
+    },
+    /// Keep it here for the local role of the full address, as before #528:
+    /// the hub knows no such peer, or nothing reached the hub.
+    KeepLocal { warning: String },
+}
+
+/// `send`, and the decision the CLI and the MCP `publish` share. A refusal
+/// is an error. A hub that knows no such peer, or one that cannot be reached
+/// before anything was sent, leaves the message local with a warning.
+pub fn send_or_keep(to: &Address, msg: &Outgoing<'_>) -> Result<Delivery, String> {
+    let handed = match send(to, msg) {
+        Ok(h) => h,
+        Err(SendError::NotSent(e)) => {
+            return Ok(Delivery::KeepLocal {
+                warning: format!(
+                    "the message did not reach the bus hub ({e}); it is queued here for the local role '{to}'"
+                ),
+            });
+        }
+        Err(SendError::Failed(e)) => return Err(e),
+    };
+    let warning = handed.warning(to);
+    match &handed.outcome {
+        Outcome::UnknownPeer => Ok(Delivery::KeepLocal {
+            warning: warning.unwrap_or_default(),
+        }),
+        Outcome::Refused(r) | Outcome::WrongHub(r) => Err(format!(
+            "the bus hub {} refused the message: {r}",
+            handed.hub
+        )),
+        _ => Ok(Delivery::Handed { handed, warning }),
+    }
 }
 
 /// Dial the hub one-shot, send the forward and wait for the answer that
 /// names its forward id. Mirrors `lease::request_with`: up to `attempts`
-/// sends, each waiting `answer_timeout`. A retry is safe because the hub
-/// keys its queue on the forward id.
+/// rounds over the hub's known addresses, each send waiting
+/// `answer_timeout`. A retry is safe because the hub keys its queue on the
+/// forward id.
 pub fn request(
     hub: &str,
     identity: &PeerId,
@@ -978,12 +1094,15 @@ pub fn request(
     attempts: u32,
     answer_timeout: Duration,
     sent: &AtomicBool,
-) -> Result<Outcome, String> {
-    let psk = super::load_peer_psk(hub)
-        .ok_or_else(|| format!("bus hub '{hub}' is not paired with this machine"))?;
+) -> Result<Outcome, SendError> {
+    let psk = super::load_peer_psk(hub).ok_or_else(|| {
+        SendError::NotSent(format!("bus hub '{hub}' is not paired with this machine"))
+    })?;
     let candidates = super::cli::dial_candidates(hub);
     if candidates.is_empty() {
-        return Err(format!("no address on record for bus hub '{hub}'"));
+        return Err(SendError::NotSent(format!(
+            "no address on record for bus hub '{hub}'"
+        )));
     }
     let payload = forward.to_payload();
     let mut last_err = String::new();
@@ -1002,19 +1121,27 @@ pub fn request(
                 }
             };
             if remote != hub {
-                return Err(format!("{addr} is {remote}, not the bus hub {hub}"));
+                last_err = format!("{addr} is {remote}, not the bus hub {hub}");
+                continue;
             }
             let agreed = registry
                 .lock()
                 .ok()
                 .and_then(|r| r.get_peer(&remote).map(|c| c.features.clone()))
                 .unwrap_or_default();
-            check_supported(hub, &agreed)?;
+            if let Err(e) = check_supported(hub, &agreed) {
+                last_err = e;
+                continue;
+            }
             let msg = message(identity.as_str(), MessageType::BusForward, payload.clone());
-            registry
+            let wrote = registry
                 .lock()
-                .map_err(|_| "registry lock poisoned".to_string())?
-                .send_to(&remote, &msg)?;
+                .map_err(|_| "registry lock poisoned".to_string())
+                .and_then(|r| r.send_to(&remote, &msg));
+            if let Err(e) = wrote {
+                last_err = e;
+                continue;
+            }
             sent.store(true, Ordering::SeqCst);
             match await_result(&registry, &forward.forward_id, answer_timeout) {
                 Some(outcome) => return Ok(outcome),
@@ -1026,11 +1153,12 @@ pub fn request(
         }
     }
     if sent.load(Ordering::SeqCst) {
-        return Err(format!(
-            "no answer from bus hub '{hub}'; the message may be queued there"
-        ));
+        return Err(SendError::Failed(format!(
+            "no answer from bus hub '{hub}'; forward {} may be queued there",
+            forward.forward_id
+        )));
     }
-    Err(last_err)
+    Err(SendError::NotSent(last_err))
 }
 
 fn await_result(
@@ -1098,11 +1226,11 @@ mod tests {
     }
 
     impl Directory for FakeDir {
-        fn resolve(&self, name: &str) -> Option<String> {
+        fn resolve(&self, name: &str) -> Result<Option<String>, String> {
             if self.peers.contains(name) {
-                return Some(name.into());
+                return Ok(Some(name.into()));
             }
-            self.names.get(name).cloned()
+            Ok(self.names.get(name).cloned())
         }
         fn is_reader(&self, peer: &str) -> bool {
             self.readers.contains(peer)
@@ -1253,10 +1381,40 @@ mod tests {
             )
             .unwrap();
         roster.admit(MAC, "hive-1", Admission::Approved).unwrap();
-        let dir = LocalDirectory::with_roster(HUB, roster);
+        let dir = LocalDirectory::with_roster(HUB, roster, |_| true);
         assert!(dir.is_reader(PC));
         assert!(!dir.is_reader(MAC));
         assert!(!dir.is_reader("stranger"));
+    }
+
+    #[cfg(feature = "hive")]
+    #[test]
+    fn a_member_name_two_members_share_is_refused() {
+        use crate::hive::membership::{Admission, Roster};
+        let tmp = tempfile::tempdir().unwrap();
+        let roster = Roster::at(tmp.path());
+        for (peer, label) in [(MAC, "macbook"), ("intruder-1", "macbook"), (PC, "old-pc")] {
+            roster
+                .record_request(peer, "hive-1", Some(label.into()))
+                .unwrap();
+            roster.admit(peer, "hive-1", Admission::Approved).unwrap();
+        }
+        // The PC asked again under a new name, so the old one is no longer
+        // its name.
+        roster
+            .record_request(PC, "hive-1", Some("windows-pc".into()))
+            .unwrap();
+        let dir =
+            LocalDirectory::with_roster(HUB, roster, |p| matches!(p, MAC | PC | "intruder-1"));
+        let err = dir.resolve("macbook").unwrap_err();
+        assert!(err.contains("more than one hive member"), "{err}");
+        assert_eq!(dir.resolve("windows-pc").unwrap().as_deref(), Some(PC));
+        assert_eq!(dir.resolve("old-pc").unwrap(), None);
+
+        let conn = open_memory();
+        let (outcome, _) = intake(&conn, &fwd("f1", "macbook", 1), &NoLinks, &dir, 1);
+        assert!(matches!(outcome, Outcome::Refused(r) if r.contains("more than one")));
+        assert_eq!(queued(&conn), 0);
     }
 
     #[test]
@@ -1419,6 +1577,10 @@ mod tests {
             MAC,
             &Outcome::Queued.to_payload("f1", Some(PC))
         ));
+        // A target that names another hub, or none, leaves the row on the
+        // hub, so it is sent again until it expires.
+        let wrong = Outcome::WrongHub("x".into()).to_payload("f1", Some(PC));
+        assert!(!hub_ack(&conn, MAC, &wrong));
         assert_eq!(queued(&conn), 1);
     }
 
@@ -1440,19 +1602,53 @@ mod tests {
             drain_inbox(&mut conn, "builder", None).unwrap()[0].hop_count,
             8
         );
-        // Hop 8 would arrive as 9, which is refused.
+        // Hop 8 would arrive as 9, which is refused at the receiver.
         let refused = accept_delivery(&conn, MAC, Some(HUB), HUB, &from_hub(&fwd("f8", MAC, 8)));
         assert!(matches!(refused, Some(Outcome::Refused(r)) if r.contains("hop limit")));
-        // The hub already refuses hop 9 when the sender hands it over.
+        // The hub refuses hop 8 when the sender hands it over, and queues
+        // nothing, so the sender hears it at once.
         let (outcome, _) = intake(
             &conn,
-            &fwd("f9", MAC, 9),
+            &fwd("f8", MAC, 8),
             &FakeLinks::with(&[]),
             &FakeDir::standard(),
             1,
         );
         assert!(matches!(outcome, Outcome::Refused(r) if r.contains("hop limit")));
+        assert_eq!(queued(&conn), 0);
         assert!(drain_inbox(&mut conn, "builder", None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_sender_refuses_hop_8_before_it_dials() {
+        let msg = Outgoing {
+            subject: "task.created",
+            msg_type: "task",
+            body: "b",
+            priority: "normal",
+            sender_role: None,
+            thread_id: None,
+            hop: 8,
+        };
+        let to = Address {
+            role: "builder".into(),
+            peer: MAC.into(),
+        };
+        let err = send(&to, &msg).unwrap_err();
+        assert!(
+            matches!(&err, SendError::Failed(e) if e.contains("hop limit")),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn an_anonymous_forward_shows_the_machine_it_came_from() {
+        let mut conn = open_memory();
+        let mut f = fwd("f1", MAC, 1);
+        f.sender_role = None;
+        accept_delivery(&conn, MAC, Some(HUB), HUB, &from_hub(&f));
+        let inbox = drain_inbox(&mut conn, "builder", None).unwrap();
+        assert_eq!(inbox[0].sender_role.as_deref(), Some("anonymous@pc-1"));
     }
 
     #[test]
@@ -1461,7 +1657,7 @@ mod tests {
         let p = from_hub(&fwd("f1", MAC, 1));
         for (hub, from) in [(Some(HUB), "stranger"), (None, HUB)] {
             let got = accept_delivery(&conn, MAC, hub, from, &p);
-            assert!(matches!(got, Some(Outcome::Refused(r)) if r.contains("not the bus hub")));
+            assert!(matches!(got, Some(Outcome::WrongHub(r)) if r.contains("not the bus hub")));
         }
         let wrong_target = from_hub(&fwd("f2", "other-9", 1));
         assert!(matches!(
@@ -1489,6 +1685,7 @@ mod tests {
             Outcome::Unsupported("u".into()),
             Outcome::UnknownPeer,
             Outcome::Refused("r".into()),
+            Outcome::WrongHub("w".into()),
         ] {
             assert_eq!(Outcome::from_payload(&o.to_payload("f1", None)), Some(o));
         }
@@ -1508,7 +1705,7 @@ mod tests {
             .handle_inbound(&PeerId(PC.into()), &from_pc, &up, &dir, 1)
             .unwrap();
         assert_eq!(out.len(), 2);
-        let Out::Reply(to, reply) = &out[0] else {
+        let Out::Reply(to, _, reply) = &out[0] else {
             panic!("the sender's answer goes back on its own link")
         };
         assert_eq!(to.as_str(), PC);
@@ -1521,9 +1718,10 @@ mod tests {
         let acks = mac
             .handle_inbound(&PeerId(HUB.into()), onward, &up, &dir, 2)
             .unwrap();
-        let [Out::Link(to, ack)] = acks.as_slice() else {
+        let [Out::Reply(to, request, ack)] = acks.as_slice() else {
             panic!("one ack to the hub")
         };
+        assert_eq!(request, &onward.id);
         assert_eq!(to.as_str(), HUB);
         assert_eq!(ack.payload["outcome"], "delivered");
 

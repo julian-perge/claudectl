@@ -119,7 +119,9 @@ pub struct PublishArgs {
 pub struct PublishResult {
     pub message_id: String,
     pub sanitized: bool,
-    /// The hop count stored on the new row (`parent_hop + 1`).
+    /// The hop count stored on the new row (`parent_hop + 1`). For a message
+    /// handed to the bus hub, the hop on this machine: the target stores it
+    /// one hop further on.
     pub hop_count: u32,
     /// The role the message was queued for, once `addressed_to_path` has
     /// been resolved (#596).
@@ -501,8 +503,8 @@ impl BusServer {
             );
             let (sender, thread) = (sender_role.clone(), args.thread_id.clone());
             let target = addr.clone();
-            let handed = tokio::task::spawn_blocking(move || {
-                busfwd::send(
+            let delivery = tokio::task::spawn_blocking(move || {
+                busfwd::send_or_keep(
                     &target,
                     &busfwd::Outgoing {
                         subject: &subject,
@@ -517,17 +519,10 @@ impl BusServer {
             })
             .await
             .map_err(|e| McpError::internal_error(e.to_string(), None))?
-            .map_err(|e| McpError::internal_error(e, None))?;
-            let warning = handed.warning(&addr);
-            match handed.outcome {
-                busfwd::Outcome::UnknownPeer => note = warning,
-                busfwd::Outcome::Refused(r) => {
-                    return Err(McpError::invalid_params(
-                        format!("the bus hub {} refused the message: {r}", handed.hub),
-                        None,
-                    ));
-                }
-                outcome => {
+            .map_err(|e| McpError::invalid_params(e, None))?;
+            match delivery {
+                busfwd::Delivery::KeepLocal { warning } => note = Some(warning),
+                busfwd::Delivery::Handed { handed, warning } => {
                     return Ok(Json(PublishResult {
                         message_id: handed.forward_id,
                         sanitized,
@@ -535,7 +530,7 @@ impl BusServer {
                         addressed_to: Some(addr.to_string()),
                         warning,
                         hub: Some(handed.hub),
-                        forward_outcome: Some(outcome.as_str().to_string()),
+                        forward_outcome: Some(handed.outcome.as_str().to_string()),
                     }));
                 }
             }
