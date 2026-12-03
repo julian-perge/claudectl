@@ -568,6 +568,10 @@ fn git_command(dir: &Path) -> Command {
         .arg(dir)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GCM_INTERACTIVE", "never")
+        // MSYS2's git expands `{`, `}`, `*`, `?` and `[` in the arguments a
+        // Windows program gives it, such as a folder name or a ref. `noglob`
+        // turns that off. Other git builds ignore the variable.
+        .env("MSYS", "noglob")
         .stdin(Stdio::null());
     cmd
 }
@@ -630,18 +634,40 @@ pub struct Located {
 /// yet, so git runs in the nearest folder that does.
 ///
 /// The root comes from the folder git ran in and the relative `--show-cdup`,
-/// never from a path git prints. On Windows, the git of MSYS2 or Git for
-/// Windows' bash prints `/c/x` for `C:\x`, which a Windows program cannot
-/// open, and a hook's bash puts that git first on PATH.
+/// because on Windows the git of MSYS2 or Git for Windows' bash prints `/c/x`
+/// for `C:\x`, and a hook's bash puts that git first on PATH. Git computes
+/// the cdup from the real path, so when the folder is reached through a
+/// junction or a symlink, the cdup does not fit the given path. The root is
+/// then the top level git prints, in Windows form.
 pub fn locate(file: &Path) -> Option<Located> {
     let mut dir = file.parent()?;
     while !dir.is_dir() {
         dir = dir.parent()?;
     }
-    let out = git(dir, &["rev-parse", "--show-cdup", "--show-prefix"])?;
+    let out = git(
+        dir,
+        &[
+            "rev-parse",
+            "--show-cdup",
+            "--show-prefix",
+            "--show-toplevel",
+        ],
+    )?;
     let mut lines = out.lines();
-    let repo_root = root_from_cdup(dir, lines.next()?.trim());
+    let cdup = lines.next()?.trim();
     let prefix = lines.next().unwrap_or("").trim();
+    let toplevel = lines.next().unwrap_or("").trim();
+    let mut repo_root = root_from_cdup(dir, cdup);
+    if !same_folder(&Path::new(&repo_root).join(prefix), dir) {
+        if toplevel.is_empty() {
+            return None;
+        }
+        repo_root = if cfg!(windows) {
+            normalize_root(&msys_path_to_windows(toplevel))
+        } else {
+            normalize_root(toplevel)
+        };
+    }
     let rest: Vec<String> = file
         .strip_prefix(dir)
         .ok()?
@@ -652,6 +678,35 @@ pub fn locate(file: &Path) -> Option<Located> {
         repo_root,
         rel: format!("{prefix}{}", rest.join("/")),
     })
+}
+
+/// Whether two paths are one folder on disk. False when either cannot be
+/// resolved.
+fn same_folder(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// `/c/Users/x` as `C:/Users/x`: a path as MSYS2 git prints it, in the form a
+/// Windows program can open. Any other path is returned as it is.
+pub fn msys_path_to_windows(path: &str) -> String {
+    let bytes = path.as_bytes();
+    let is_drive = bytes.len() >= 2
+        && bytes[0] == b'/'
+        && bytes[1].is_ascii_alphabetic()
+        && (bytes.len() == 2 || bytes[2] == b'/');
+    if !is_drive {
+        return path.to_string();
+    }
+    let drive = (bytes[1] as char).to_ascii_uppercase();
+    let rest = &path[2..];
+    if rest.is_empty() {
+        format!("{drive}:/")
+    } else {
+        format!("{drive}:{rest}")
+    }
 }
 
 /// The repo root, from the folder git ran in and its `--show-cdup` output,
@@ -1765,10 +1820,16 @@ mod tests {
     }
 
     fn repos() -> Repos {
+        repos_under("")
+    }
+
+    /// `repos`, in a folder named `sub` inside the temporary folder.
+    fn repos_under(sub: &str) -> Repos {
         let tmp = tempfile::tempdir().unwrap();
-        let origin = tmp.path().join("origin.git");
-        let a = tmp.path().join("a");
-        let b = tmp.path().join("b");
+        let base = tmp.path().join(sub);
+        let origin = base.join("origin.git");
+        let a = base.join("a");
+        let b = base.join("b");
         std::fs::create_dir_all(&origin).unwrap();
         run_git(&origin, &["init", "--bare", "-b", "main"]);
         std::fs::create_dir_all(&a).unwrap();
@@ -1781,7 +1842,7 @@ mod tests {
         run_git(&a, &["remote", "add", "origin", origin.to_str().unwrap()]);
         run_git(&a, &["push", "-u", "origin", "main"]);
         run_git(
-            tmp.path(),
+            &base,
             &["clone", origin.to_str().unwrap(), b.to_str().unwrap()],
         );
         Repos { _tmp: tmp, a, b }
@@ -2314,7 +2375,7 @@ mod tests {
         if !msys_git.exists() {
             return;
         }
-        let r = repos();
+        let r = repos_under("re{x}po");
         write(&r.b.join("sdk/a.h"), "changed by b\n");
         run_git(&r.b, &["commit", "-am", "b changes sdk"]);
         run_git(&r.b, &["push"]);
@@ -2336,5 +2397,73 @@ mod tests {
         assert!(fetched);
         assert_eq!(notice, Some(format!("pull first: {sha} changed sdk/")));
         assert!(pushed);
+    }
+
+    #[test]
+    fn an_msys_path_becomes_a_windows_path() {
+        assert_eq!(msys_path_to_windows("/c/Users/x/repo"), "C:/Users/x/repo");
+        assert_eq!(msys_path_to_windows("/d"), "D:/");
+        assert_eq!(msys_path_to_windows("/c/"), "C:/");
+        assert_eq!(msys_path_to_windows("C:/Users/x"), "C:/Users/x");
+        assert_eq!(msys_path_to_windows("/cd/x"), "/cd/x");
+        assert_eq!(msys_path_to_windows("/home/x"), "/home/x");
+        assert_eq!(msys_path_to_windows("/"), "/");
+    }
+
+    /// A link to a folder inside the repo: `j` points to `r/a`. Git gives a
+    /// cdup that fits `r/a/b`, not `j/b`.
+    fn linked_repo() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("r");
+        std::fs::create_dir_all(repo.join("a").join("b")).unwrap();
+        run_git(&repo, &["init", "-b", "main"]);
+        let link = tmp.path().join("j");
+        (tmp, repo, link)
+    }
+
+    fn assert_located_through_link(repo: &Path, link: &Path) {
+        let loc = locate(&link.join("b").join("x.h")).unwrap();
+        assert_eq!(loc.rel, "a/b/x.h");
+        assert_eq!(
+            std::fs::canonicalize(&loc.repo_root).unwrap(),
+            std::fs::canonicalize(repo).unwrap()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn locate_finds_the_repo_through_a_symlink() {
+        let (_tmp, repo, link) = linked_repo();
+        std::os::unix::fs::symlink(repo.join("a"), &link).unwrap();
+        assert_located_through_link(&repo, &link);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn locate_finds_the_repo_through_a_junction() {
+        let (_tmp, repo, link) = linked_repo();
+        let made = Command::new("cmd")
+            .arg("/C")
+            .arg("mklink")
+            .arg("/J")
+            .arg(&link)
+            .arg(repo.join("a"))
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        assert_located_through_link(&repo, &link);
+
+        let msys_git = PathBuf::from(r"C:\msys64\usr\bin\git.exe");
+        if msys_git.exists() {
+            TEST_GIT.with(|g| *g.borrow_mut() = Some(msys_git));
+            let loc = locate(&link.join("b").join("x.h"));
+            TEST_GIT.with(|g| *g.borrow_mut() = None);
+            let loc = loc.unwrap();
+            assert_eq!(loc.rel, "a/b/x.h");
+            assert_eq!(
+                std::fs::canonicalize(&loc.repo_root).unwrap(),
+                std::fs::canonicalize(&repo).unwrap()
+            );
+        }
     }
 }
