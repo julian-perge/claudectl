@@ -1905,7 +1905,7 @@ fn brain_gate_deny_emits_continue_on_block_envelope() {
         .unwrap_or_else(|e| panic!("hook stdout not JSON: {e}\n{stdout}"));
 
     // Legacy fields for older Claude Code runtimes.
-    assert_eq!(v["decision"], "deny");
+    assert_eq!(v["decision"], "block");
     assert!(
         v["reason"]
             .as_str()
@@ -2051,7 +2051,7 @@ fn brain_gate_deny_preserves_special_chars_in_reasoning() {
     // string and would corrupt output on quotes/newlines.
     let v: serde_json::Value = serde_json::from_str(&stdout)
         .unwrap_or_else(|e| panic!("hook stdout not JSON: {e}\n{stdout}"));
-    assert_eq!(v["decision"], "deny");
+    assert_eq!(v["decision"], "block");
     let reason = v["hookSpecificOutput"]["permissionDecisionReason"]
         .as_str()
         .unwrap_or_default();
