@@ -7,8 +7,10 @@
 //! to date by this machine's `relay serve` as the peer reports) is what the
 //! sensor reads and what the verdicts come from.
 //!
-//! The task's `cwd` is used on the peer as-is: both machines keep the repo at
-//! the same path. Work comes back as a branch in the peer's worktree, named in
+//! The peer runs the task in the same folder under its own home folder when
+//! the task's `cwd` is inside this machine's home folder, and in the `cwd`
+//! as sent otherwise (`relay::delegation::resolve_cwd`). Work comes back as a
+//! branch in the peer's worktree, named in
 //! the handoff.
 //!
 //! Without the `relay` feature there are no peers: delegating is an error and

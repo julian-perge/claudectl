@@ -186,7 +186,7 @@ waiting: task_…_7: this machine is draining; baradas-mac-mini-508f9c0e didn't 
 
 ### Rules for running on a peer
 
-- **The repo lives at the same path on both machines.** A task's `cwd` is used on the peer as-is. If it doesn't exist there, that attempt fails with "working directory does not exist on this host".
+- **The repo lives at the same place on both machines.** When a task's `cwd` is inside your home folder, the peer uses the same folder under its own home folder, so `~/code/x` matches `/Users/a/code/x` on a Mac and `C:\Users\b\code\x` on Windows. A peer that lacks that folder but has the `cwd` as sent uses the `cwd`. A `cwd` outside the home folder is used as-is. If the folder doesn't exist there, that attempt fails with "working directory does not exist on this host". A peer older than this change always uses the `cwd` as sent.
 - **The work comes back as a branch on the peer.** The handoff names it (`claudectl/<name>-<id>`). Fetch it the way you'd fetch any branch from that machine, for example over ssh.
 - **A peer never runs two attempts of one task at once.** If the supervising machine stops hearing about an attempt (its relay was down, say), it asks the peer to stop that attempt before sending the task again. The peer also refuses a second attempt while the first is still running.
 - **Both machines need `relay serve` running**, on builds that agree the `supervised-task` feature (each `relay serve` logs the features a link agreed). The supervisor won't send a supervised task to an older peer, which would skip the verifiers.
