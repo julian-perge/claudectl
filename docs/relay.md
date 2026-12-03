@@ -260,23 +260,23 @@ Either going stale for more than 120s is a `doctor` failure that names the log a
 ```
 ✗ headless service      loaded, but it has stopped ticking — wedged, not running
     → Nothing has written the heartbeat for over 120s. Check
-      ~/.claudectl/headless/agent.err.log and restart with
-      `claudectl relay install-agent --headless`.
+      ~/.claudectl/headless/agent.err.log and restart it with
+      `launchctl kickstart -k gui/$(id -u)/io.claudectl.headless`.
 ```
 
 Neither check nags a machine that deliberately installed no service: not-installed is an advisory, not a failure.
 
 Details worth knowing:
 
-- **Re-run `install-agent` to change anything.** It rewrites the service definition and restarts the service, so changing a port or picking up a `brew upgrade` is one command. It leaves a running service alone when neither its definition nor the `claudectl` binary changed, so adding `--headless` does not restart the relay. It keeps the binary's size and time in `~/.claudectl/<relay|headless>/agent.binary` to see a change.
-- **Re-running changes nothing when nothing changed.** An already-running service whose definition is byte-identical is left strictly alone, so adding `--headless` does not restart a relay you did not ask it to touch.
+- **Re-run `install-agent` to change anything.** It rewrites the service definition and restarts the service, so changing a port or picking up a `brew upgrade` is one command. It leaves a running service alone when neither its definition nor the `claudectl` binary changed, so adding `--headless` does not restart the relay. It keeps the binary's path, size and time in `~/.claudectl/<relay|headless>/agent.binary` to see a change. A service installed by an older build has no such file, so the next `install-agent` restarts it once.
+- **A re-run does not restart a stuck service.** When a service is loaded but stuck and nothing changed, restart it with the service manager. `doctor` names the command for your platform.
 - **Uninstall never leaves an orphan.** The plist is removed even if unloading complains — an orphaned plist that keeps resurrecting a service you thought you removed is the usual way this feature goes wrong. `agent-status` also detects the reverse case (loaded, plist missing) and tells you to run `uninstall-agent`.
 - **`--auth-token` lands in the plist**, under `~/Library/LaunchAgents`, readable by your user. The install output says so when you pass one.
 - **The relay is killed abruptly on unload**, not asked to shut down. That is safe: `fleet.json` and the knowledge store are both written atomically, so the worst case is losing the current one-second tick rather than a torn file.
 
 ### Linux
 
-The same commands. `install-agent` writes a real `systemd --user` unit — `~/.config/systemd/user/claudectl-relay.service`, and `claudectl-headless.service` with `--headless` — runs `daemon-reload` and `enable --now`, then calls `loginctl enable-linger` so the unit survives logout the way a launchd agent does.
+The same commands. `install-agent` writes a real `systemd --user` unit — `~/.config/systemd/user/claudectl-relay.service`, and `claudectl-headless.service` with `--headless` — runs `daemon-reload`, `enable` and `restart`, then calls `loginctl enable-linger` so the unit survives logout the way a launchd agent does.
 
 ### Windows
 

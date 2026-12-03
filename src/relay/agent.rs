@@ -476,6 +476,25 @@ pub fn service_path(service: Service) -> PathBuf {
     unit_path(service)
 }
 
+/// The command that restarts a running service, for hints. A re-run of
+/// `install-agent` does not restart a service whose definition and binary are
+/// unchanged, so it cannot fix a service that is loaded but stuck.
+#[cfg(target_os = "macos")]
+pub fn restart_hint(service: Service) -> String {
+    format!("`launchctl kickstart -k gui/$(id -u)/{}`", service.label())
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn restart_hint(service: Service) -> String {
+    format!("`systemctl --user restart {}`", service.unit_name())
+}
+
+#[cfg(windows)]
+pub fn restart_hint(service: Service) -> String {
+    let task = task_name(service);
+    format!("`schtasks /End /TN {task}`, then `schtasks /Run /TN {task}`")
+}
+
 pub fn status(service: Service) -> AgentStatus {
     let path = service_path(service);
     AgentStatus {
