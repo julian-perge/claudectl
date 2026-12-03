@@ -2148,9 +2148,12 @@ fn cmd_send_session(
             .map(|c| c.finish_sending(budget));
 
         // Wait for the receiver to say where it landed (#511). It answers on
-        // this same connection and writes the ack *before* dropping its
-        // handle, so the ack is queued ahead of the EOF that ends our reader
-        // — by the time the drain above returns, it is normally already here.
+        // this same connection. It keeps its reply handle open after its
+        // reader sees our half-close, and closes it only after it writes the
+        // ack, so the ack is queued ahead of the EOF that ends our reader. By
+        // the time the drain above returns, the ack is normally already here.
+        // A receiver that never answers closes the handle after 30 s, so the
+        // drain above can time out first.
         //
         // An ack is a stronger signal than the drain: it means placed and
         // resumable, not merely read off the socket. So it is checked even

@@ -363,11 +363,12 @@ fn handle_incoming(
     //
     // Never registered, not "only when a link already exists": a rule that
     // depends on what else is connected is a race, which is how #487 happened.
-    // Keep a way to answer a one-shot delivery before the connection is
-    // dropped (#511). An independent `try_clone` handle, so the reader thread
-    // exiting on EOF does not close it, and held outside `PeerRegistry` so no
-    // collision rule can reach it — registering it there is exactly what #487
-    // forbids.
+    // Keep a way to answer a one-shot delivery after the connection is
+    // dropped here (#511). An independent `try_clone` handle, so the reader
+    // thread exiting on EOF does not close it, and held outside
+    // `PeerRegistry` so no collision rule can reach it — registering it there
+    // is exactly what #487 forbids. `TransientReplies` keeps it after the
+    // reader ends, until a reply uses it or a grace period passes.
     //
     // A clone that fails is not fatal: the delivery itself still works, and
     // the sender falls back to the behaviour it had before, which is a row
