@@ -460,6 +460,7 @@ claudectl includes a Claude Code plugin in `claude-plugin/` that integrates the 
 |-----------|------|-------------|
 | `brain-gate.sh` | PreToolUse hook | Queries the brain before Bash/Write/Edit/NotebookEdit calls |
 | `budget-check.sh` | PreToolUse hook | Denies tool calls when session exceeds budget |
+| `lease-hook.sh` | PreToolUse, PostToolUse and SessionEnd hook | Soft leases on shared folders: see below |
 | `/brain` | Command | Toggle brain mode: `/brain on`, `/brain off`, `/brain auto` |
 | `/sessions` | Command | Show all active sessions with status, cost, and health |
 | `/spend` | Command | Cost breakdown by project and time window |
@@ -478,6 +479,34 @@ claudectl includes a Claude Code plugin in `claude-plugin/` that integrates the 
 6. Returns `{"decision":"approve"}` or `{"decision":"deny","reason":"..."}` to Claude Code
 
 In `on` mode, low-confidence brain approvals fall through to normal permission prompts. In `auto` mode, all brain approvals execute.
+
+### Soft leases on shared folders
+
+Sessions on different machines can work in one repo when each has its own checkout. `lease-hook.sh` warns a session before it edits a folder that another session is changing. It never blocks a tool call.
+
+List the shared folders in `.claudectl/shared-paths` at the repo root, one repo-relative folder per line. A `#` starts a comment. List the smallest folders that are really shared (`src/render/`, not `src/`), because one lease covers the whole folder.
+
+```
+# .claudectl/shared-paths
+sdk/
+src/render/
+```
+
+The hook calls the hidden command `claudectl coord lease-hook <pre|post|end>`, which reads the hook payload on stdin and always exits 0.
+
+- **Before a Write, Edit or NotebookEdit** of a file under a shared folder (the most specific one that matches):
+  - It claims an exclusive fleet lease on the folder without waiting. The resource is the `origin` URL without scheme, user and `.git`, plus the folder, for example `path_glob:github.com/owner/repo/sdk/`, so checkouts on different machines contend for one lease. The reason is `<branch> on <host>`.
+  - When another session holds the folder, it warns: `sdk/ is being changed by <session>@<peer> (<reason>). Pull its branch when it is released, or work elsewhere.`
+  - It runs `git fetch` at most once per 5 minutes per repo. When the upstream of the current branch has commits that touch the folder and are not in `HEAD`, it warns `pull first: <sha> changed sdk/`.
+  - A session that already holds the lease does not claim it again on each edit. It confirms the lease with the authority every 4 minutes.
+- **After a tool call:** after a successful `git push`, the hook releases the lease on each held folder that has no difference between `@{u}` and `HEAD` and no uncommitted change. It also releases the lease on a folder the session has not edited for 30 minutes. A branch without an upstream has nothing to compare, so after a push without `-u` the lease is released only when the session is idle for 30 minutes or ends.
+- **At SessionEnd:** Claude Code gives SessionEnd hooks 1.5 s, and a plugin hook cannot raise that. So the hook starts `claudectl coord lease-hook end-worker <session>` as a detached process and returns. The worker releases every fleet lease the authority lists for the session, then deletes the session's state. A lease of a session that crashed, or whose worker did not run, expires at its TTL.
+
+Without `claudectl`, a `[relay] lease_authority` or the folder list, the hook says nothing. Without an authority, or when the authority does not answer, it still runs the git check. Each authority call sends its request at most twice and takes at most 5 s. When the hook cannot connect to the authority, it does not ask it again for 2 minutes. One request that was sent and got no answer does not start that pause, because another request from the same machine can take the answer. Two in a row start a 1-minute pause. Per-session state is in `~/.claudectl/coord/lease-hook/<session>.json`, behind a lock file.
+
+Path leases overlap at folder boundaries: `sdk/` holds `sdk/x.h` but not `sdk2/`. A path lease on `**`, `*` or `/` overlaps every other path lease, the fleet's shared-folder leases too.
+
+The release carries no commit, so the "pull first" notice comes from git, not from the lease.
 
 ## Security
 

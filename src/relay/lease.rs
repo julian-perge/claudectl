@@ -23,6 +23,7 @@
 //!   own lease and is told it's granted, instead of creating a second one.
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
@@ -38,6 +39,11 @@ pub const OWNER_SEP: char = '@';
 
 /// How long a requester waits for one answer before retrying.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The start of the error a request returns when it was sent and no answer
+/// came. A caller can tell this from a failed connection, which means the
+/// authority cannot be reached.
+pub const NO_ANSWER: &str = "no answer from lease authority";
 
 /// How many times a requester sends one request before giving up. A retry is
 /// safe: a claim names its lease id, so a repeat is recognised.
@@ -261,6 +267,7 @@ fn handle_claim(
         store::ClaimOutcome::Conflict(c) => json!({
             "holder": c.owner_session_id,
             "holder_lease": c.id,
+            "reason": c.reason,
             "expires_at": c.expires_at,
         }),
         store::ClaimOutcome::Queued { ahead } => json!({"ahead": ahead}),
@@ -411,15 +418,24 @@ pub fn is_request(t: MessageType) -> bool {
 
 // ── The requester ───────────────────────────────────────────────────────
 
-/// Send one request to the authority and wait for its answer. Retried up to
-/// `REQUEST_ATTEMPTS` times when no answer comes: the authority keeps one
-/// reply handle per peer, so a concurrent request from this machine can take
-/// ours, and a retry is safe because a claim names its lease id.
-pub fn request(
+/// Send one request to the authority and wait up to `answer_timeout` for its
+/// answer. Sent up to `attempts` times when no answer comes: the authority
+/// keeps one reply handle per peer, so a concurrent request from this machine
+/// can take ours, and a retry is safe because a claim names its lease id. The
+/// CLI uses `REQUEST_ATTEMPTS` and `REQUEST_TIMEOUT`; the lease hook uses less,
+/// because it runs inside a tool call.
+///
+/// `sent` is set once the request has gone to the authority. When it was sent
+/// and no attempt got an answer, the error starts with `NO_ANSWER`, even if a
+/// later attempt could not connect.
+pub fn request_with(
     authority: &str,
     identity: &PeerId,
     msg_type: MessageType,
     payload: Value,
+    attempts: u32,
+    answer_timeout: Duration,
+    sent: &AtomicBool,
 ) -> Result<Value, String> {
     let request_id = payload
         .get("request_id")
@@ -443,7 +459,7 @@ pub fn request(
     };
 
     let mut last_err = String::new();
-    for _ in 0..REQUEST_ATTEMPTS {
+    for _ in 0..attempts.max(1) {
         for addr in &candidates {
             let (remote, registry) = match super::cli::try_connect_with(
                 *addr,
@@ -472,14 +488,18 @@ pub fn request(
                 .lock()
                 .map_err(|_| "registry lock poisoned".to_string())?
                 .send_to(&remote, &msg)?;
-            match await_result(&registry, &request_id, REQUEST_TIMEOUT) {
+            sent.store(true, Ordering::SeqCst);
+            match await_result(&registry, &request_id, answer_timeout) {
                 Some(reply) => return Ok(reply),
                 None => {
-                    last_err = format!("no answer from lease authority '{authority}'");
+                    last_err = format!("{NO_ANSWER} '{authority}'");
                     break; // retry from the first address
                 }
             }
         }
+    }
+    if sent.load(Ordering::SeqCst) {
+        return Err(format!("{NO_ANSWER} '{authority}'"));
     }
     Err(last_err)
 }

@@ -250,7 +250,8 @@ http_addr = "127.0.0.1"     # bind address for the coordinator HTTP API
 # auth_token = "…"          # no default; the API's bearer token
 # lease_authority = "<peer-id>"  # no default; the peer that grants fleet-wide leases
                             # (`coord claim --fleet`). Set the same value on every
-                            # machine, including the authority itself.
+                            # machine, including the authority itself. The plugin's
+                            # lease hook claims through it too (docs/reference.md).
 
 [hive]
 enabled = true              # OFF by default; sharing across machines also needs relay

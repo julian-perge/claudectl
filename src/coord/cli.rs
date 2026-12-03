@@ -205,6 +205,16 @@ pub enum CoordCommand {
     /// Run coordination eval scenarios
     Eval,
 
+    /// Plugin hook for soft leases on shared folders. Reads the hook's JSON
+    /// on stdin, prints advice at most, and always exits 0
+    #[command(hide = true)]
+    LeaseHook {
+        /// pre, post, end or end-worker
+        event: String,
+        /// The session, for end-worker
+        session: Option<String>,
+    },
+
     /// Delete old events, resolved blockers, expired leases
     Prune {
         /// Retention period in days
@@ -299,6 +309,10 @@ pub fn dispatch_command(command: &CoordCommand, json_mode: bool) -> io::Result<(
         CoordCommand::Metrics { since } => cmd_metrics(since.as_deref(), json_mode),
         CoordCommand::Eval => cmd_eval(json_mode),
         CoordCommand::Prune { days } => cmd_prune(*days, json_mode),
+        CoordCommand::LeaseHook { event, session } => {
+            super::lease_hook::run(event, session.as_deref());
+            Ok(())
+        }
     }
 }
 
@@ -739,6 +753,9 @@ fn cmd_claim(
 }
 
 /// `--fleet`: leases held by one authority for the whole fleet (#569).
+#[cfg(feature = "relay")]
+pub(crate) use fleet::ask_with as fleet_ask;
+
 mod fleet {
     use super::*;
 
@@ -786,6 +803,25 @@ mod fleet {
     /// is the authority.
     #[cfg(feature = "relay")]
     fn ask(msg_type: MessageType, payload: serde_json::Value) -> io::Result<serde_json::Value> {
+        ask_with(
+            msg_type,
+            payload,
+            lease::REQUEST_ATTEMPTS,
+            lease::REQUEST_TIMEOUT,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+    }
+
+    /// `ask` with its own number of attempts and wait per answer. The lease
+    /// hook calls it with a short budget, because it runs inside a tool call.
+    #[cfg(feature = "relay")]
+    pub(crate) fn ask_with(
+        msg_type: MessageType,
+        payload: serde_json::Value,
+        attempts: u32,
+        answer_timeout: std::time::Duration,
+        sent: &std::sync::atomic::AtomicBool,
+    ) -> io::Result<serde_json::Value> {
         let cfg = crate::config::Config::load();
         let authority = cfg
             .relay
@@ -815,7 +851,16 @@ mod fleet {
             );
             return Ok(lease::handle(&conn, msg_type, &payload, me.as_str(), &live));
         }
-        lease::request(&authority, &me, msg_type, payload).map_err(io::Error::other)
+        lease::request_with(
+            &authority,
+            &me,
+            msg_type,
+            payload,
+            attempts,
+            answer_timeout,
+            sent,
+        )
+        .map_err(io::Error::other)
     }
 
     #[cfg(feature = "relay")]

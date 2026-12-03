@@ -185,7 +185,7 @@ pub fn load_or_create_identity() -> PeerId {
 }
 
 /// Short hostname (first component, lowercased).
-fn hostname_short() -> String {
+pub(crate) fn hostname_short() -> String {
     let full = std::env::var("HOSTNAME")
         .or_else(|_| {
             std::process::Command::new("hostname")
