@@ -645,7 +645,11 @@ pub fn hub_ack(
     };
     let key = origin_id(origin, fid);
     if let Outcome::WrongHub(reason) = &outcome {
-        if warned.insert(key) {
+        let is_target = forwards::get_forward(conn, origin, fid)
+            .ok()
+            .flatten()
+            .is_some_and(|row| row.target_peer == from);
+        if is_target && warned.insert(key.clone()) {
             println!(
                 "[{}] bus hub: {from} did not take {origin}/{fid}; the hub sends it again every minute until it expires: {reason}",
                 crate::logger::timestamp_now()
@@ -657,7 +661,7 @@ pub fn hub_ack(
     }
     let deleted = forwards::delete_forward(conn, origin, fid, from).unwrap_or(false);
     if deleted {
-        warned.remove(&origin_id(origin, fid));
+        warned.remove(&key);
         if let Outcome::Refused(reason) = &outcome {
             println!(
                 "[{}] bus hub: {from} refused {origin}/{fid}: {reason}",
@@ -820,9 +824,6 @@ impl Bridge {
                     .and_then(Value::as_str)
                     .and_then(|f| forward_id(f).ok())
                     .unwrap_or_default();
-                let Some(conn) = self.conn() else {
-                    return Some(Vec::new());
-                };
                 let origin = msg
                     .payload
                     .get("origin_peer")
@@ -832,6 +833,7 @@ impl Bridge {
                 // A forward that names its origin comes from a hub to its
                 // target. This machine is a hub itself, so the sender is not
                 // its hub. The answer names the row, so that hub keeps it.
+                // It needs no bus.db, so it is sent even when that cannot open.
                 if is_hub && origin.is_some() {
                     let ack = message(
                         &me,
@@ -839,8 +841,12 @@ impl Bridge {
                         wrong_hub(from.as_str(), &me, Some(&me))
                             .to_payload(&fid, origin.as_deref()),
                     );
-                    Some(vec![Out::Reply(from.clone(), msg.id.clone(), ack)])
-                } else if is_hub {
+                    return Some(vec![Out::Reply(from.clone(), msg.id.clone(), ack)]);
+                }
+                let Some(conn) = self.conn() else {
+                    return Some(Vec::new());
+                };
+                if is_hub {
                     let (outcome, onward) =
                         hub_intake(conn, &me, from.as_str(), &msg.payload, links, dir, now_ms);
                     let reply = message(
@@ -1618,6 +1624,52 @@ mod tests {
         let wrong = Outcome::WrongHub("x".into()).to_payload("f1", Some(PC));
         assert!(!hub_ack(&conn, MAC, &wrong, &mut HashSet::new()));
         assert_eq!(queued(&conn), 1);
+    }
+
+    #[test]
+    fn only_the_rows_target_can_mark_a_wrong_hub_warning() {
+        let conn = open_memory();
+        intake(&conn, &fwd("f1", MAC, 1), &NoLinks, &FakeDir::standard(), 1);
+        let wrong = Outcome::WrongHub("x".into()).to_payload("f1", Some(PC));
+        let mut warned = HashSet::new();
+        hub_ack(&conn, "someone-else", &wrong, &mut warned);
+        let unknown = Outcome::WrongHub("x".into()).to_payload("no-such-row", Some(PC));
+        hub_ack(&conn, MAC, &unknown, &mut warned);
+        assert!(warned.is_empty());
+        hub_ack(&conn, MAC, &wrong, &mut warned);
+        assert_eq!(warned.len(), 1);
+        // The final ack removes the row and the warning together.
+        hub_ack(
+            &conn,
+            MAC,
+            &Outcome::Delivered.to_payload("f1", Some(PC)),
+            &mut warned,
+        );
+        assert!(warned.is_empty());
+    }
+
+    #[test]
+    fn a_hub_answers_wrong_hub_without_its_bus_db() {
+        let mut other = Bridge::new(MAC, Some(MAC));
+        // A store that cannot open: the bridge must not need it here.
+        other.conn = None;
+        let mut f = fwd("f1", MAC, 1);
+        f.origin_peer = Some(PC.into());
+        let delivery = message(HUB, MessageType::BusForward, f.to_payload());
+        let out = other
+            .handle_inbound(
+                &PeerId(HUB.into()),
+                &delivery,
+                &NoLinks,
+                &FakeDir::standard(),
+                1,
+            )
+            .unwrap();
+        let [Out::Reply(_, _, ack)] = out.as_slice() else {
+            panic!("one answer")
+        };
+        assert_eq!(ack.payload["outcome"], "wrong_hub");
+        assert!(other.conn.is_none(), "bus.db was not opened");
     }
 
     // ── The receiver ──
