@@ -333,10 +333,19 @@ fn add_column_if_missing(
             return Ok(());
         }
     }
-    conn.execute_batch(&format!(
+    match conn.execute_batch(&format!(
         "ALTER TABLE {table} ADD COLUMN {column} {type_decl}"
-    ))?;
-    Ok(())
+    )) {
+        Ok(()) => Ok(()),
+        // Two processes can open a new bus.db at once, and both see the
+        // column missing. The second ALTER then fails, but the column exists.
+        Err(e) if is_duplicate_column(&e) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn is_duplicate_column(e: &rusqlite::Error) -> bool {
+    e.to_string().contains("duplicate column name")
 }
 
 // ---------------- Messages ---------------------------------------------------
@@ -843,6 +852,22 @@ mod tests {
         // Peek after drain is also empty.
         let peeked3 = peek_inbox(&conn, "impl", None).unwrap();
         assert!(peeked3.is_empty());
+    }
+
+    #[test]
+    fn a_column_another_process_added_first_is_not_an_error() {
+        let conn = open_memory();
+        let err = conn
+            .execute_batch("ALTER TABLE messages ADD COLUMN hop_count INTEGER")
+            .unwrap_err();
+        assert!(is_duplicate_column(&err), "{err}");
+        // Two connections migrating one file in turn both succeed.
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("bus.db");
+        let a = open_at(&path).unwrap();
+        let b = open_at(&path).unwrap();
+        migrate(&a).unwrap();
+        migrate(&b).unwrap();
     }
 
     #[test]
