@@ -627,8 +627,14 @@ pub fn flush(
 
 /// A target's acknowledgement. The row goes only when the peer that sent the
 /// acknowledgement is the row's target and the outcome is final. Returns
-/// whether a row was deleted.
-pub fn hub_ack(conn: &Connection, from: &str, payload: &Value) -> bool {
+/// whether a row was deleted. `warned` holds the rows a `wrong_hub` answer
+/// was already logged for, so a row resent every minute is logged once.
+pub fn hub_ack(
+    conn: &Connection,
+    from: &str,
+    payload: &Value,
+    warned: &mut std::collections::HashSet<String>,
+) -> bool {
     let Some(outcome) = Outcome::from_payload(payload) else {
         return false;
     };
@@ -637,17 +643,21 @@ pub fn hub_ack(conn: &Connection, from: &str, payload: &Value) -> bool {
     let (Some(fid), Some(origin)) = (fid, origin) else {
         return false;
     };
+    let key = origin_id(origin, fid);
     if let Outcome::WrongHub(reason) = &outcome {
-        println!(
-            "[{}] bus hub: {from} did not take {origin}/{fid}, kept for a retry: {reason}",
-            crate::logger::timestamp_now()
-        );
+        if warned.insert(key) {
+            println!(
+                "[{}] bus hub: {from} did not take {origin}/{fid}; the hub sends it again every minute until it expires: {reason}",
+                crate::logger::timestamp_now()
+            );
+        }
     }
     if !outcome.is_final() {
         return false;
     }
     let deleted = forwards::delete_forward(conn, origin, fid, from).unwrap_or(false);
     if deleted {
+        warned.remove(&origin_id(origin, fid));
         if let Outcome::Refused(reason) = &outcome {
             println!(
                 "[{}] bus hub: {from} refused {origin}/{fid}: {reason}",
@@ -660,6 +670,13 @@ pub fn hub_ack(conn: &Connection, from: &str, payload: &Value) -> bool {
 
 // ── The receiver ────────────────────────────────────────────────────────
 
+fn wrong_hub(from: &str, me: &str, hub: Option<&str>) -> Outcome {
+    Outcome::WrongHub(format!(
+        "{from} is not the bus hub of {me}; {me}'s hub is {}",
+        hub.unwrap_or("none")
+    ))
+}
+
 /// Take a forward from `from` on the target machine. `None` when the local
 /// store failed: no answer goes back, so the hub keeps the row and sends it
 /// again.
@@ -671,9 +688,7 @@ pub fn accept_delivery(
     payload: &Value,
 ) -> Option<Outcome> {
     if hub != Some(from) {
-        return Some(Outcome::WrongHub(format!(
-            "{from} is not the bus hub of {me}; set [relay] lease_authority = \"{from}\" on {me}"
-        )));
+        return Some(wrong_hub(from, me, hub));
     }
     let f = match Forward::from_payload(payload) {
         Ok(f) => f,
@@ -742,6 +757,7 @@ pub struct Bridge {
     hub: Option<String>,
     conn: Option<Connection>,
     last_flush: Option<Instant>,
+    wrong_hub_warned: std::collections::HashSet<String>,
 }
 
 impl Bridge {
@@ -752,6 +768,7 @@ impl Bridge {
             hub: hub.map(str::to_string),
             conn: None,
             last_flush: None,
+            wrong_hub_warned: std::collections::HashSet::new(),
         }
     }
 
@@ -806,7 +823,24 @@ impl Bridge {
                 let Some(conn) = self.conn() else {
                     return Some(Vec::new());
                 };
-                if is_hub {
+                let origin = msg
+                    .payload
+                    .get("origin_peer")
+                    .and_then(Value::as_str)
+                    .filter(|o| super::is_valid_peer_id(o))
+                    .map(str::to_string);
+                // A forward that names its origin comes from a hub to its
+                // target. This machine is a hub itself, so the sender is not
+                // its hub. The answer names the row, so that hub keeps it.
+                if is_hub && origin.is_some() {
+                    let ack = message(
+                        &me,
+                        MessageType::BusForwardResult,
+                        wrong_hub(from.as_str(), &me, Some(&me))
+                            .to_payload(&fid, origin.as_deref()),
+                    );
+                    Some(vec![Out::Reply(from.clone(), msg.id.clone(), ack)])
+                } else if is_hub {
                     let (outcome, onward) =
                         hub_intake(conn, &me, from.as_str(), &msg.payload, links, dir, now_ms);
                     let reply = message(
@@ -820,12 +854,6 @@ impl Bridge {
                     }
                     Some(out)
                 } else {
-                    let origin = msg
-                        .payload
-                        .get("origin_peer")
-                        .and_then(Value::as_str)
-                        .filter(|o| super::is_valid_peer_id(o))
-                        .map(str::to_string);
                     let Some(outcome) =
                         accept_delivery(conn, &me, hub.as_deref(), from.as_str(), &msg.payload)
                     else {
@@ -845,9 +873,16 @@ impl Bridge {
                 // link instead of the one-shot one, and the sender has already
                 // given up on it or will retry.
                 if is_hub {
+                    let mut warned = std::mem::take(&mut self.wrong_hub_warned);
                     if let Some(conn) = self.conn() {
-                        hub_ack(conn, from.as_str(), &msg.payload);
+                        hub_ack(conn, from.as_str(), &msg.payload, &mut warned);
                     }
+                    // Rows that expire never get a final answer, so their
+                    // keys are dropped in bulk rather than one by one.
+                    if warned.len() > 10_000 {
+                        warned.clear();
+                    }
+                    self.wrong_hub_warned = warned;
                 }
                 Some(Vec::new())
             }
@@ -1557,8 +1592,8 @@ mod tests {
 
         // The ack removes the row. An ack from another peer does not.
         let ack = first.to_payload("f1", Some(PC));
-        assert!(!hub_ack(&hub_db, "someone-else", &ack));
-        assert!(hub_ack(&hub_db, MAC, &ack));
+        assert!(!hub_ack(&hub_db, "someone-else", &ack, &mut HashSet::new()));
+        assert!(hub_ack(&hub_db, MAC, &ack, &mut HashSet::new()));
         assert_eq!(queued(&hub_db), 0);
     }
 
@@ -1575,12 +1610,13 @@ mod tests {
         assert!(!hub_ack(
             &conn,
             MAC,
-            &Outcome::Queued.to_payload("f1", Some(PC))
+            &Outcome::Queued.to_payload("f1", Some(PC)),
+            &mut HashSet::new()
         ));
         // A target that names another hub, or none, leaves the row on the
         // hub, so it is sent again until it expires.
         let wrong = Outcome::WrongHub("x".into()).to_payload("f1", Some(PC));
-        assert!(!hub_ack(&conn, MAC, &wrong));
+        assert!(!hub_ack(&conn, MAC, &wrong, &mut HashSet::new()));
         assert_eq!(queued(&conn), 1);
     }
 
@@ -1655,9 +1691,10 @@ mod tests {
     fn the_receiver_takes_forwards_only_from_its_hub() {
         let conn = open_memory();
         let p = from_hub(&fwd("f1", MAC, 1));
-        for (hub, from) in [(Some(HUB), "stranger"), (None, HUB)] {
+        for (hub, from, named) in [(Some(HUB), "stranger", HUB), (None, HUB, "none")] {
             let got = accept_delivery(&conn, MAC, hub, from, &p);
-            assert!(matches!(got, Some(Outcome::WrongHub(r)) if r.contains("not the bus hub")));
+            let want = format!("{from} is not the bus hub of {MAC}; {MAC}'s hub is {named}");
+            assert_eq!(got, Some(Outcome::WrongHub(want)));
         }
         let wrong_target = from_hub(&fwd("f2", "other-9", 1));
         assert!(matches!(
@@ -1735,6 +1772,42 @@ mod tests {
             hub.handle_inbound(&PeerId(PC.into()), &hb, &up, &dir, 4)
                 .is_none()
         );
+    }
+
+    /// Two machines that each think they are the hub: a delivery from one
+    /// gets `wrong_hub` from the other, naming the row, so the first keeps
+    /// the row and logs the problem once.
+    #[test]
+    fn a_hub_that_gets_a_delivery_answers_wrong_hub() {
+        let dir = FakeDir::standard();
+        let up = FakeLinks::with(&[(MAC, Link::Up)]);
+        let mut hub = Bridge::with_conn(HUB, Some(HUB), open_memory());
+        let mut other = Bridge::with_conn(MAC, Some(MAC), open_memory());
+
+        let from_pc = message(PC, MessageType::BusForward, fwd("f1", MAC, 1).to_payload());
+        let out = hub
+            .handle_inbound(&PeerId(PC.into()), &from_pc, &up, &dir, 1)
+            .unwrap();
+        let Out::Link(_, onward) = &out[1] else {
+            panic!("the onward message goes over the registry")
+        };
+        let answer = other
+            .handle_inbound(&PeerId(HUB.into()), onward, &up, &dir, 2)
+            .unwrap();
+        let [Out::Reply(_, _, ack)] = answer.as_slice() else {
+            panic!("one answer to the first hub")
+        };
+        assert_eq!(ack.payload["outcome"], "wrong_hub");
+        assert_eq!(ack.payload["origin_peer"], PC);
+        assert_eq!(ack.payload["forward_id"], "f1");
+        assert!(other.conn.as_ref().map(queued).unwrap_or(0) == 0);
+
+        for t in 3..5 {
+            hub.handle_inbound(&PeerId(MAC.into()), ack, &up, &dir, t)
+                .unwrap();
+        }
+        assert_eq!(queued(hub.conn.as_ref().unwrap()), 1);
+        assert_eq!(hub.wrong_hub_warned.len(), 1);
     }
 
     #[test]
