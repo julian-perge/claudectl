@@ -682,6 +682,7 @@ fn cmd_serve(
             let messages = reg.drain_messages();
             #[cfg(feature = "hive")]
             let connected_now = reg.connected_peers();
+            replies.prune_stale();
             for (from_peer, msg) in messages {
                 // #455: the gossip arms live in one module both loops call.
                 // Keeping a copy in each is what let the dialling loop quietly
@@ -928,6 +929,10 @@ fn cmd_serve(
                                                 "[{ts}] session {} from {from_peer}: {e}",
                                                 chunk.session_id
                                             );
+                                            // No ack will come, so end the
+                                            // connection now rather than let
+                                            // the sender wait out its timeouts.
+                                            replies.release(&from_peer, &msg.id);
                                         }
                                     }
                                 }
@@ -2152,8 +2157,10 @@ fn cmd_send_session(
         // reader sees our half-close, and closes it only after it writes the
         // ack, so the ack is queued ahead of the EOF that ends our reader. By
         // the time the drain above returns, the ack is normally already here.
-        // A receiver that never answers closes the handle after 30 s, so the
-        // drain above can time out first.
+        // A receiver that cannot place a chunk closes the connection at once,
+        // so the drain returns and no ack comes. A receiver that never reads
+        // the last chunk closes it 30 s after its reader ended, so the drain
+        // above can time out first.
         //
         // An ack is a stronger signal than the drain: it means placed and
         // resumable, not merely read off the socket. So it is checked even

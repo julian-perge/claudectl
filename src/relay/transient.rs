@@ -13,10 +13,11 @@
 // at `sent` forever — indistinguishable from a transfer that never arrived.
 //
 // So this is a map of write handles, kept beside the registry rather than in
-// it. Nothing here participates in peer collision, heartbeats, or reconnect;
-// an entry lives for one connection and is dropped as soon as it is used or
-// the connection ends. The handle is an independent `TcpStream` clone, so the
-// reader thread exiting on EOF does not close it.
+// it. Nothing here participates in peer collision, heartbeats, or reconnect.
+// An entry lives for one connection. It is dropped when a reply uses it, when
+// the serve loop releases it because no reply will come, or by the periodic
+// prune (see `TransientReplies`). The handle is an independent `TcpStream`
+// clone, so the reader thread exiting on EOF does not close it.
 
 use std::collections::HashMap;
 use std::net::TcpStream;
@@ -35,20 +36,27 @@ use super::{PeerId, RelayMessage};
 /// one-shot dials from one machine at the same time, such as a bus forward
 /// and a lease request, therefore each get their own answer.
 ///
-/// **Lifetime.** A connection's entry is removed when a reply uses it. A
-/// sender may half-close its side and then wait for the answer, so the end of
-/// the connection's reader does not remove the entry: the serve loop may not
-/// have read the last message yet. An entry whose reader ended more than
-/// `READER_DONE_GRACE` ago is removed on the next `remember` or `reply`.
+/// **Lifetime.** A connection's entry is removed when a reply uses it, or
+/// when the serve loop calls `release` because no reply will come. A sender
+/// may half-close its side and then wait for the answer, so the end of the
+/// connection's reader does not remove the entry: the serve loop may not have
+/// read the last message yet. `prune_stale`, which the serve loop calls every
+/// tick, removes an entry whose reader ended more than `READER_DONE_GRACE`
+/// ago, and any entry open longer than `MAX_OPEN`. A removed entry's socket is
+/// shut down, so the sender sees the end of the connection at once.
 #[derive(Clone, Default)]
 pub struct TransientReplies {
     inner: Arc<Mutex<Handles>>,
 }
 
-/// How long a handle is kept after its connection's reader ended. The serve
-/// loop reads its messages once a second, and a sender waits at most a few
-/// seconds for the answer, so this is ample.
+/// How long a handle is kept after its connection's reader ended, so the
+/// serve loop can still answer the last message. The serve loop reads its
+/// messages once a second, so this leaves it many ticks.
 const READER_DONE_GRACE: Duration = Duration::from_secs(30);
+
+/// The longest a handle is kept at all. A one-shot sender that never closes
+/// its side would otherwise hold one for the life of the process.
+const MAX_OPEN: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Default)]
 struct Handles {
@@ -63,13 +71,16 @@ struct Handle {
     /// The framing its connection agreed (#562): a reply in the wrong framing
     /// is garbage to the reader waiting on the other end.
     framing: Framing,
+    opened: Instant,
     /// When the connection's reader ended, if it has.
     reader_done: Option<Instant>,
 }
 
 impl Handles {
     fn close(&mut self, conn: u64) {
-        self.conns.remove(&conn);
+        if let Some(h) = self.conns.remove(&conn) {
+            let _ = h.stream.shutdown(std::net::Shutdown::Both);
+        }
         self.arrived_on.retain(|_, c| *c != conn);
     }
 
@@ -78,8 +89,9 @@ impl Handles {
             .conns
             .iter()
             .filter(|(_, h)| {
-                h.reader_done
-                    .is_some_and(|t| now.duration_since(t) > READER_DONE_GRACE)
+                now.saturating_duration_since(h.opened) > MAX_OPEN
+                    || h.reader_done
+                        .is_some_and(|t| now.saturating_duration_since(t) > READER_DONE_GRACE)
             })
             .map(|(id, _)| *id)
             .collect();
@@ -113,6 +125,7 @@ impl TransientReplies {
                     Handle {
                         stream,
                         framing,
+                        opened: Instant::now(),
                         reader_done: None,
                     },
                 );
@@ -125,8 +138,12 @@ impl TransientReplies {
         std::thread::spawn(move || {
             for (peer, msg) in rx {
                 if let Ok(mut h) = inner.lock() {
-                    h.arrived_on
-                        .insert((peer.as_str().to_string(), msg.id.clone()), conn);
+                    // A handle already released or pruned must not be found
+                    // again through a later message.
+                    if h.conns.contains_key(&conn) {
+                        h.arrived_on
+                            .insert((peer.as_str().to_string(), msg.id.clone()), conn);
+                    }
                 }
                 if forward_to.send((peer, msg)).is_err() {
                     break;
@@ -151,7 +168,32 @@ impl TransientReplies {
         let Some(mut handle) = self.take(peer, request_id) else {
             return Err(format!("no open one-shot connection from {peer}"));
         };
-        protocol::write_frame(&mut handle.stream, msg, handle.framing).map_err(|e| e.to_string())
+        let written = protocol::write_frame(&mut handle.stream, msg, handle.framing)
+            .map_err(|e| e.to_string());
+        // Nothing else is written on a one-shot connection, so the sender may
+        // see the end of it right after the answer.
+        let _ = handle.stream.shutdown(std::net::Shutdown::Write);
+        written
+    }
+
+    /// Drop the handle of the connection the message `request_id` from `peer`
+    /// came on, because no reply will come. Its socket is shut down, so a
+    /// sender waiting for an answer sees the end of the connection at once.
+    pub fn release(&self, peer: &PeerId, request_id: &str) {
+        if let Some(h) = self.take(peer, request_id) {
+            let _ = h.stream.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
+    /// Drop the handles `Lifetime` above describes as stale.
+    pub fn prune_stale(&self) {
+        self.prune_stale_at(Instant::now());
+    }
+
+    fn prune_stale_at(&self, now: Instant) {
+        if let Ok(mut h) = self.inner.lock() {
+            h.prune(now);
+        }
     }
 
     fn take(&self, peer: &PeerId, request_id: &str) -> Option<Handle> {
@@ -242,21 +284,20 @@ mod tests {
         assert_eq!(replies.len(), 0);
     }
 
-    /// A session transfer half-closes its side and then waits for the ack, so
-    /// the receiver's reader ends before the serve loop answers. The answer
-    /// must still reach the sender.
-    #[test]
-    fn a_reply_after_the_sender_half_closed_still_arrives() {
-        use std::io::BufReader;
+    /// A real socket pair whose receiving side `remember` holds. The
+    /// receiver's own handle is dropped, so the held one is the last.
+    fn half_closed_delivery(
+        replies: &TransientReplies,
+        peer: &PeerId,
+        id: &str,
+    ) -> std::io::BufReader<Stream> {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let sender = Stream::connect(listener.local_addr().unwrap()).unwrap();
         let (receiver, _) = listener.accept().unwrap();
-
-        let replies = TransientReplies::new();
-        let peer = PeerId("sender-4".into());
         let (out, rx) = channel();
         let tx = replies.remember(receiver.try_clone().unwrap(), Framing::Lines, out);
-        tx.send((peer.clone(), message("last-chunk"))).unwrap();
+        drop(receiver);
+        tx.send((peer.clone(), message(id))).unwrap();
         rx.recv().unwrap();
         sender.shutdown(std::net::Shutdown::Write).unwrap();
         // The reader reached the end of the connection.
@@ -273,26 +314,68 @@ mod tests {
         {
             std::thread::sleep(Duration::from_millis(10));
         }
+        sender
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        std::io::BufReader::new(sender)
+    }
 
+    /// A session transfer half-closes its side and then waits for the ack, so
+    /// the receiver's reader ends before the serve loop answers. The answer
+    /// must still reach the sender, followed by the end of the connection.
+    #[test]
+    fn a_reply_after_the_sender_half_closed_still_arrives() {
+        let replies = TransientReplies::new();
+        let peer = PeerId("sender-4".into());
+        let mut read = half_closed_delivery(&replies, &peer, "last-chunk");
         replies.reply(&peer, "last-chunk", &message("ack")).unwrap();
-        let mut read = BufReader::new(sender);
         let got = protocol::read_message(&mut read).unwrap().unwrap();
         assert_eq!(got.id, "ack");
+        assert!(protocol::read_message(&mut read).unwrap().is_none());
     }
 
     #[test]
-    fn a_handle_whose_reader_ended_long_ago_is_dropped() {
+    fn a_released_handle_ends_the_connection_at_once() {
+        let replies = TransientReplies::new();
+        let peer = PeerId("sender-5".into());
+        let mut read = half_closed_delivery(&replies, &peer, "bad-chunk");
+        replies.release(&peer, "bad-chunk");
+        assert_eq!(replies.len(), 0);
+        assert!(protocol::read_message(&mut read).unwrap().is_none());
+    }
+
+    #[test]
+    fn prune_stale_drops_old_handles_whatever_the_reader_does() {
         let replies = TransientReplies::new();
         let (out, _rx) = channel();
-        let _tx = replies.remember(a_socket(), Framing::Lines, out);
-        let mut h = replies.inner.lock().unwrap();
+        let _done = replies.remember(a_socket(), Framing::Lines, out.clone());
+        let _open = replies.remember(a_socket(), Framing::Lines, out);
         let now = Instant::now();
-        for handle in h.conns.values_mut() {
-            handle.reader_done = Some(now);
+        {
+            let mut h = replies.inner.lock().unwrap();
+            for (id, handle) in h.conns.iter_mut() {
+                handle.opened = now;
+                if *id == 1 {
+                    handle.reader_done = Some(now);
+                }
+            }
         }
-        h.prune(now + READER_DONE_GRACE);
-        assert_eq!(h.conns.len(), 1, "kept within the grace period");
-        h.prune(now + READER_DONE_GRACE + Duration::from_secs(1));
-        assert_eq!(h.conns.len(), 0);
+        replies.prune_stale_at(now + READER_DONE_GRACE);
+        assert_eq!(replies.len(), 2, "both kept within the grace period");
+        replies.prune_stale_at(now + READER_DONE_GRACE + Duration::from_secs(1));
+        assert_eq!(replies.len(), 1, "the one whose reader ended is gone");
+        replies.prune_stale_at(now + MAX_OPEN + Duration::from_secs(1));
+        assert_eq!(replies.len(), 0, "a connection that never ends is gone too");
+    }
+
+    #[test]
+    fn a_message_on_a_released_connection_is_not_recorded() {
+        let replies = TransientReplies::new();
+        let (out, rx) = channel();
+        let tx = replies.remember(a_socket(), Framing::Lines, out);
+        replies.inner.lock().unwrap().close(1);
+        tx.send((PeerId("p".into()), message("late"))).unwrap();
+        rx.recv().unwrap();
+        assert!(replies.inner.lock().unwrap().arrived_on.is_empty());
     }
 }
