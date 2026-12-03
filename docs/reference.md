@@ -262,6 +262,17 @@ Both ends of a connection gossip: the dialler and the listener each offer the
 other whatever it has not been sent, every 12 seconds, incrementally. A peer that
 joins long after a distillation catches up on the next tick.
 
+### Bus between machines
+
+A bus address `role@peer` names a role on another machine (#528). `bus send <role@peer> <body>` and the MCP `publish` with `addressed_to = "role@peer"` both take it.
+
+- **The bus hub** is the peer in `[relay] lease_authority`, the same always-on peer that grants fleet leases. Set it on every machine, the hub included. Without it, nothing crosses machines.
+- **The address** is split at the last `@`. The part after it is a peer id or the name a hive member joined with. The message goes to the hub unless a role with the full address is bound on this machine, or the peer part is this machine's own id (then it is the local role before the `@`). When the hub knows no such peer, the message is queued here for the local role of the full name, as before, with a warning.
+- **Refused:** the reserved roles `supervisor` and `operator`, a sender that is a hive member with `hive.read` only, and a message over the hop cap. The receiver stores the message with the hop count plus 1, so a message sent at hop 8 is refused there. The body limit and the leading-`/` rule apply on both ends.
+- **Delivery:** the sender dials the hub one-shot and waits up to 5 s, at most 3 times. The answer is `sent`, `queued` (the target is not connected), `delivered` (the target is the hub), or `unsupported` (the target runs a claudectl without `bus-forward`). The hub keeps a message in its `bus.db` until the target acknowledges it, and sends it again every 60 s until then. A message the target never acknowledges is deleted after 7 days. The target stores each message once, even when it gets it twice.
+- **The sender is not told** when the message reaches the other machine. On the target, the message's sender reads `<sender role>@<origin peer>`, so a reply to it crosses back.
+- **The receiving machine** must run `relay serve` (or `relay connect`) with the same `lease_authority`. It takes bus messages only from that peer.
+
 ### Hive Mind
 
 Share knowledge, distill learnings. Local knowledge needs nothing; sharing it

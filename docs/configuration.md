@@ -252,6 +252,8 @@ http_addr = "127.0.0.1"     # bind address for the coordinator HTTP API
                             # (`coord claim --fleet`). Set the same value on every
                             # machine, including the authority itself. The plugin's
                             # lease hook claims through it too (docs/reference.md).
+                            # The same peer is the bus hub for `role@peer`
+                            # addresses (docs/reference.md, Bus between machines).
 
 [hive]
 enabled = true              # OFF by default; sharing across machines also needs relay
