@@ -453,7 +453,13 @@ fn cmd_serve(
     } else {
         None
     };
-    spawn_startup_dials(Arc::clone(&registry), identity.clone(), advertised_port);
+    let startup_dials_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    spawn_startup_dials(
+        Arc::clone(&registry),
+        identity.clone(),
+        advertised_port,
+        Arc::clone(&startup_dials_done),
+    );
 
     // Start HTTP coordinator server if configured
     let http_port = http_port.or(relay_cfg.http_port);
@@ -668,6 +674,7 @@ fn cmd_serve(
 
     // This machine's sessions, advertised to peers on every heartbeat.
     let mut local_feed = super::advertise::LocalSessionFeed::new();
+    let mut last_peer_scan = std::time::Instant::now();
 
     while running.load(std::sync::atomic::Ordering::Relaxed) {
         std::thread::sleep(std::time::Duration::from_secs(1));
@@ -676,6 +683,18 @@ fn cmd_serve(
         // `ps` and reads JSONL tails, and holding the lock across that would
         // stall incoming messages.
         let collected = local_feed.collect_if_due(std::time::Instant::now());
+
+        // `relay join` and `relay accept` pair in another process, so once a
+        // minute this loop reads the peer store again and dials each paired
+        // peer that has no link and no dial waiting.
+        let new_targets = if startup_dials_done.load(std::sync::atomic::Ordering::Relaxed)
+            && last_peer_scan.elapsed() >= PEER_SCAN_INTERVAL
+        {
+            last_peer_scan = std::time::Instant::now();
+            known_dial_targets()
+        } else {
+            Vec::new()
+        };
 
         // Process incoming messages and tick
         if let Ok(mut reg) = registry.lock() {
@@ -1112,6 +1131,10 @@ fn cmd_serve(
             // note in lan.rs.
             if let Some(seen) = lan_seen.as_ref() {
                 relearn_moved_peers(&seen.peers);
+            }
+
+            for id in reg.adopt_known_peers(new_targets) {
+                println!("Peer {id} is paired but has no link; dialling it");
             }
 
             let events = reg.tick(identity.as_str(), Some(local_feed.sessions()));
@@ -2405,6 +2428,22 @@ fn parse_candidates(meta: Option<&serde_json::Value>) -> Vec<SocketAddr> {
     out
 }
 
+/// How often a running serve looks for paired peers that have no link.
+const PEER_SCAN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Every paired peer with a key that loads and a dialable address, with the
+/// address it was last seen at.
+fn known_dial_targets() -> Vec<(super::PeerId, SocketAddr)> {
+    list_known_peers()
+        .into_iter()
+        .filter(|id| load_peer_psk(id).is_some())
+        .filter_map(|id| {
+            let addr = dial_candidates(&id).first().copied()?;
+            Some((super::PeerId(id), addr))
+        })
+        .collect()
+}
+
 /// Dial every peer we have both a PSK and a stored address for (#464).
 ///
 /// Without this, two machines that both run only `relay serve` never connect:
@@ -2425,10 +2464,15 @@ fn parse_candidates(meta: Option<&serde_json::Value>) -> Vec<SocketAddr> {
 /// since the listener records one too, so both dial and both accept.
 /// `PeerRegistry::add_peer` resolves that collision deterministically (#480),
 /// keeping the connection opened by the lower peer id.
+///
+/// `done` is set when every dial here has ended. The serve loop waits for it
+/// before it looks for peers with no link, so that it does not dial a peer
+/// that this thread has not reached yet.
 fn spawn_startup_dials(
     registry: Arc<Mutex<PeerRegistry>>,
     identity: super::PeerId,
     listen_port: Option<u16>,
+    done: Arc<std::sync::atomic::AtomicBool>,
 ) {
     let targets: Vec<(String, Vec<SocketAddr>)> = list_known_peers()
         .into_iter()
@@ -2439,103 +2483,114 @@ fn spawn_startup_dials(
         .filter(|(_, addrs)| !addrs.is_empty())
         .collect();
     if targets.is_empty() {
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
         return;
     }
 
     std::thread::spawn(move || {
-        for (id, addrs) in targets {
-            let peer_id = super::PeerId(id.clone());
-
-            // Dial unconditionally, even if the peer appears to be connected
-            // already. Checking first looks like a cheap way to avoid a
-            // redundant socket, but it is a race: the peer is doing the same
-            // thing at the same time, and both sides skipping on what the
-            // other just did leaves the pair with no agreed connection.
-            // `add_peer` resolves a genuine collision deterministically, so
-            // the worst case here is one extra handshake per peer at startup.
-            let tx = match registry.lock() {
-                Ok(reg) => reg.message_tx(),
-                Err(_) => return,
-            };
-
-            let psk = match load_peer_psk(&id) {
-                Some(psk) => psk,
-                None => {
-                    println!("Peer {id} has no pairing key on disk; not dialling");
-                    continue;
-                }
-            };
-
-            // Try each address in turn, stopping at the first that answers as
-            // the peer we expect. Connecting with the lock released: it would
-            // otherwise be held for the whole 10s timeout per address,
-            // stalling the serve loop's tick.
-            let mut connected = None;
-            let mut addr_used = None;
-            for addr in &addrs {
-                let conn = match PeerConnection::connect(
-                    *addr,
-                    &psk,
-                    &identity,
-                    tx.clone(),
-                    &super::protocol::DialIntent::peer_link(listen_port),
-                ) {
-                    Ok(c) => c,
-                    Err(e) => {
-                        // Name the address as one we saw the peer at, or a
-                        // peer that has simply moved is indistinguishable
-                        // from a host that is off.
-                        println!("Peer {id} not reachable at {addr}: {e}");
-                        continue;
-                    }
-                };
-                if conn.peer_id != peer_id {
-                    println!(
-                        "Peer {id} not dialled: {addr} answered as {} — that address \
-                         now belongs to another host",
-                        conn.peer_id
-                    );
-                    conn.shutdown();
-                    continue;
-                }
-                addr_used = Some(*addr);
-                connected = Some(conn);
-                break;
-            }
-            let (Some(conn), Some(addr)) = (connected, addr_used) else {
-                // #543: every address failed. Leave a placeholder so the
-                // reconnect loop keeps trying — including any address learned
-                // after startup (#506, #541) — instead of forgetting this peer
-                // until the process restarts. A relay is usually a launchd
-                // agent running for weeks, so "restart it" is not a fix.
-                if let (Ok(mut reg), Some(first)) = (registry.lock(), addrs.first()) {
-                    let mut pending = PeerConnection::pending(peer_id.clone(), Some(*first));
-                    // Back off from the start rather than redialling on the
-                    // very next tick, which for an unreachable host is a dial
-                    // storm against a 10s connect timeout.
-                    pending.schedule_reconnect();
-                    reg.add_peer(pending);
-                    println!("Peer {id} unreachable for now; will keep retrying");
-                }
-                continue;
-            };
-
-            let agreed = conn.features.describe();
-            match registry.lock() {
-                Ok(mut reg) => {
-                    if reg.add_peer(conn) {
-                        println!("Connected to {id} ({addr}; features: {agreed})");
-                    } else {
-                        // We and the peer dialled each other at the same
-                        // moment and the rule kept theirs. Still connected,
-                        // just not over our socket.
-                        println!("Connected to {id} (it dialled us at the same moment)");
-                    }
-                }
-                Err(_) => return,
-            }
-        }
+        dial_startup_targets(&registry, &identity, listen_port, targets);
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
     });
+}
+
+fn dial_startup_targets(
+    registry: &Arc<Mutex<PeerRegistry>>,
+    identity: &super::PeerId,
+    listen_port: Option<u16>,
+    targets: Vec<(String, Vec<SocketAddr>)>,
+) {
+    for (id, addrs) in targets {
+        let peer_id = super::PeerId(id.clone());
+
+        // Dial unconditionally, even if the peer appears to be connected
+        // already. Checking first looks like a cheap way to avoid a
+        // redundant socket, but it is a race: the peer is doing the same
+        // thing at the same time, and both sides skipping on what the
+        // other just did leaves the pair with no agreed connection.
+        // `add_peer` resolves a genuine collision deterministically, so
+        // the worst case here is one extra handshake per peer at startup.
+        let tx = match registry.lock() {
+            Ok(reg) => reg.message_tx(),
+            Err(_) => return,
+        };
+
+        let psk = match load_peer_psk(&id) {
+            Some(psk) => psk,
+            None => {
+                println!("Peer {id} has no pairing key on disk; not dialling");
+                continue;
+            }
+        };
+
+        // Try each address in turn, stopping at the first that answers as
+        // the peer we expect. Connecting with the lock released: it would
+        // otherwise be held for the whole 10s timeout per address,
+        // stalling the serve loop's tick.
+        let mut connected = None;
+        let mut addr_used = None;
+        for addr in &addrs {
+            let conn = match PeerConnection::connect(
+                *addr,
+                &psk,
+                identity,
+                tx.clone(),
+                &super::protocol::DialIntent::peer_link(listen_port),
+            ) {
+                Ok(c) => c,
+                Err(e) => {
+                    // Name the address as one we saw the peer at, or a
+                    // peer that has simply moved is indistinguishable
+                    // from a host that is off.
+                    println!("Peer {id} not reachable at {addr}: {e}");
+                    continue;
+                }
+            };
+            if conn.peer_id != peer_id {
+                println!(
+                    "Peer {id} not dialled: {addr} answered as {} — that address \
+                     now belongs to another host",
+                    conn.peer_id
+                );
+                conn.shutdown();
+                continue;
+            }
+            addr_used = Some(*addr);
+            connected = Some(conn);
+            break;
+        }
+        let (Some(conn), Some(addr)) = (connected, addr_used) else {
+            // #543: every address failed. Leave a placeholder so the
+            // reconnect loop keeps trying — including any address learned
+            // after startup (#506, #541) — instead of forgetting this peer
+            // until the process restarts. A relay is usually a launchd
+            // agent running for weeks, so "restart it" is not a fix.
+            if let (Ok(mut reg), Some(first)) = (registry.lock(), addrs.first()) {
+                let mut pending = PeerConnection::pending(peer_id.clone(), Some(*first));
+                // Back off from the start rather than redialling on the
+                // very next tick, which for an unreachable host is a dial
+                // storm against a 10s connect timeout.
+                pending.schedule_reconnect();
+                reg.add_peer(pending);
+                println!("Peer {id} unreachable for now; will keep retrying");
+            }
+            continue;
+        };
+
+        let agreed = conn.features.describe();
+        match registry.lock() {
+            Ok(mut reg) => {
+                if reg.add_peer(conn) {
+                    println!("Connected to {id} ({addr}; features: {agreed})");
+                } else {
+                    // We and the peer dialled each other at the same
+                    // moment and the rule kept theirs. Still connected,
+                    // just not over our socket.
+                    println!("Connected to {id} (it dialled us at the same moment)");
+                }
+            }
+            Err(_) => return,
+        }
+    }
 }
 
 /// Reconnect an existing peer in a registry using its stored PSK.
@@ -2546,7 +2601,12 @@ fn reconnect_peer(
     identity: &super::PeerId,
     listen_port: Option<u16>,
 ) -> Result<(), String> {
-    let psk = load_peer_psk(peer_id.as_str()).ok_or("missing peer PSK")?;
+    // `relay forget` runs in another process and cannot reach this registry,
+    // so a peer whose key is gone would otherwise be redialled forever.
+    let Some(psk) = load_peer_psk(peer_id.as_str()) else {
+        reg.remove_peer(peer_id.as_str());
+        return Err("missing peer PSK, so the peer was dropped from the mesh".into());
+    };
 
     // The address the connection was last up on first, then every other
     // address we have seen this peer at (#484). A peer that moved networks
@@ -3974,6 +4034,38 @@ mod heartbeat_never_touches_coord {
 mod tests {
     use super::{join_host_port, relay_listen_port};
     use std::net::SocketAddr;
+
+    /// The peer id is one no machine has a key for, so this needs no HOME of
+    /// its own: `load_peer_psk` finds nothing for it wherever HOME points.
+    #[test]
+    fn a_reconnect_with_no_key_drops_the_peer() {
+        use crate::relay::PeerId;
+        use crate::relay::mesh::PeerRegistry;
+        use crate::relay::peer::PeerConnection;
+
+        let id = PeerId("never-paired-test-peer-4f1c".into());
+        let addr: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let mut reg = PeerRegistry::new(30, "local-test");
+        reg.add_peer(PeerConnection::pending(id.clone(), Some(addr)));
+
+        let err = super::reconnect_peer(
+            &mut reg,
+            &id,
+            Some(addr),
+            &PeerId("local-test".into()),
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("missing peer PSK"), "{err}");
+        assert!(
+            reg.get_peer(id.as_str()).is_none(),
+            "the peer must leave the mesh"
+        );
+        assert!(
+            reg.tick("local-test", None).is_empty(),
+            "nothing may redial it"
+        );
+    }
 
     #[test]
     fn port_precedence_preserves_legacy_installations() {

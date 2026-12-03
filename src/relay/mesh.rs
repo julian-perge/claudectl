@@ -159,7 +159,42 @@ impl PeerRegistry {
         }
     }
 
-    /// Remove a peer from the registry.
+    /// Remove a peer from the registry, close its socket and drop the sessions
+    /// it reported. Returns whether the peer was there.
+    pub fn remove_peer(&mut self, id: &str) -> bool {
+        self.worker_states.remove(id);
+        match self.peers.remove(id) {
+            Some(conn) => {
+                conn.shutdown();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Add a placeholder for each paired peer that has no link and no dial
+    /// waiting, so the next `tick` dials it through its reconnect arm.
+    /// Returns the peers that got a placeholder.
+    ///
+    /// A peer has a dial waiting when its entry is an initiator: `tick` keeps
+    /// redialling those. An entry that is not connected and not an initiator
+    /// is an inbound link that died, which nothing here would redial.
+    pub fn adopt_known_peers(&mut self, known: Vec<(PeerId, std::net::SocketAddr)>) -> Vec<PeerId> {
+        let mut added = Vec::new();
+        for (id, addr) in known {
+            let has_link_or_dial = self
+                .peers
+                .get(id.as_str())
+                .is_some_and(|p| p.state == PeerState::Connected || p.is_initiator);
+            if has_link_or_dial {
+                continue;
+            }
+            self.add_peer(PeerConnection::pending(id.clone(), Some(addr)));
+            added.push(id);
+        }
+        added
+    }
+
     /// Get a reference to a peer connection.
     pub fn get_peer(&self, id: &str) -> Option<&PeerConnection> {
         self.peers.get(id)
@@ -634,6 +669,104 @@ mod tests {
                 reg.send_to("gone", &msg).is_err(),
                 "nothing can be sent to a placeholder"
             );
+        }
+    }
+
+    /// A peer paired while the relay runs must be dialled without a restart,
+    /// and a peer that is forgotten must leave the registry.
+    mod known_peers {
+        use super::super::*;
+        use std::net::{SocketAddr, TcpListener, TcpStream};
+
+        fn addr() -> SocketAddr {
+            "127.0.0.1:9999".parse().unwrap()
+        }
+
+        fn connected(reg: &PeerRegistry, id: &str) -> (PeerConnection, TcpStream) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let remote = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (accepted, _) = listener.accept().unwrap();
+            let conn =
+                PeerConnection::from_authenticated(PeerId(id.into()), accepted, reg.message_tx());
+            (conn, remote)
+        }
+
+        #[test]
+        fn a_peer_paired_after_startup_is_dialled_on_the_next_tick() {
+            let mut reg = PeerRegistry::new(30, "local-test");
+            let added = reg.adopt_known_peers(vec![(PeerId("new-peer".into()), addr())]);
+            assert_eq!(added, vec![PeerId("new-peer".into())]);
+
+            let events = reg.tick("local-test", None);
+            assert!(
+                events.iter().any(|e| matches!(
+                    e,
+                    MeshEvent::ReconnectNeeded(id, Some(a)) if id.0 == "new-peer" && *a == addr()
+                )),
+                "the new peer must be offered for a dial, got {events:?}"
+            );
+        }
+
+        #[test]
+        fn a_connected_peer_is_left_alone() {
+            let mut reg = PeerRegistry::new(30, "local-test");
+            let (conn, _remote) = connected(&reg, "live");
+            reg.add_peer(conn);
+            let added = reg.adopt_known_peers(vec![(PeerId("live".into()), addr())]);
+            assert!(added.is_empty());
+            assert_eq!(reg.connected_peers(), vec![PeerId("live".into())]);
+        }
+
+        #[test]
+        fn a_peer_with_a_dial_waiting_gets_no_second_one() {
+            let mut reg = PeerRegistry::new(30, "local-test");
+            let mut pending = PeerConnection::pending(PeerId("slow".into()), Some(addr()));
+            pending.schedule_reconnect();
+            reg.add_peer(pending);
+            let added = reg.adopt_known_peers(vec![(PeerId("slow".into()), addr())]);
+            assert!(added.is_empty());
+            assert!(
+                reg.get_peer("slow").unwrap().next_reconnect_at.is_some(),
+                "the scheduled backoff must be kept"
+            );
+        }
+
+        #[test]
+        fn a_dead_inbound_link_is_dialled() {
+            let mut reg = PeerRegistry::new(30, "local-test");
+            let (mut conn, _remote) = connected(&reg, "was-inbound");
+            conn.mark_disconnected();
+            reg.add_peer(conn);
+            let added = reg.adopt_known_peers(vec![(PeerId("was-inbound".into()), addr())]);
+            assert_eq!(added, vec![PeerId("was-inbound".into())]);
+            assert!(reg.get_peer("was-inbound").unwrap().is_initiator);
+        }
+
+        #[test]
+        fn remove_peer_drops_the_entry_and_closes_the_socket() {
+            use std::io::Read;
+            let mut reg = PeerRegistry::new(30, "local-test");
+            let (conn, mut remote) = connected(&reg, "forgotten");
+            reg.add_peer(conn);
+            assert!(reg.remove_peer("forgotten"));
+            assert!(reg.get_peer("forgotten").is_none());
+            assert!(!reg.remove_peer("forgotten"));
+            remote
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut buf = [0u8; 1];
+            assert!(
+                matches!(remote.read(&mut buf), Ok(0)),
+                "the peer must see the link close"
+            );
+        }
+
+        #[test]
+        fn a_removed_peer_is_not_offered_for_reconnect() {
+            let mut reg = PeerRegistry::new(30, "local-test");
+            reg.add_peer(PeerConnection::pending(PeerId("gone".into()), Some(addr())));
+            reg.remove_peer("gone");
+            assert!(reg.tick("local-test", None).is_empty());
         }
     }
 
