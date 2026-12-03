@@ -123,6 +123,7 @@ Defined, never sent or handled. Reserved.
 | `task_id` | string | yes | `task_<epoch>_<seq>` |
 | `prompt` | string | yes | |
 | `cwd` | string \| null | no | Always sent; `null` when unset |
+| `cwd_home` | string | no | `cwd` relative to the sender's home folder, names joined with `/`. Sent only when `cwd` is inside that folder. The worker uses the same folder under its own home folder when it exists, or when `cwd` does not exist there either. A value with `.`, `..`, `\` or `:` in a name is ignored |
 | `context` | object | no | `DelegationContext`: `git_remote`, `git_ref`, `git_commit` (each optional), `relevant_files` (`{path: content}`, ≤ 50 KB), `brain_context`, `dependency_graph {blocks[], blocked_by[]}`. Defaulted if absent or unparseable |
 
 ### `task_status` (worker → delegator, over the link)

@@ -115,6 +115,11 @@ claudectl relay status                      # how delegated tasks are doing
 claudectl relay interrupt --peer mac-mini-9f2a1b task_123 stop
 ```
 
+A `--cwd` inside your home folder is looked for under the peer's home folder,
+so `~/code/claudectl` works when the two machines have different user names or
+operating systems. When the peer has no such folder but has the `--cwd` as
+given, it uses that. A `--cwd` outside the home folder is used as-is.
+
 ### Step 6: Move a conversation to another machine
 
 Delegation starts fresh work over there. To continue *this* conversation on
