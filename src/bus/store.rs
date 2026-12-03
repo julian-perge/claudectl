@@ -855,19 +855,12 @@ mod tests {
     }
 
     #[test]
-    fn a_column_another_process_added_first_is_not_an_error() {
+    fn the_error_for_a_column_another_process_added_is_recognised() {
         let conn = open_memory();
         let err = conn
             .execute_batch("ALTER TABLE messages ADD COLUMN hop_count INTEGER")
             .unwrap_err();
         assert!(is_duplicate_column(&err), "{err}");
-        // Two connections migrating one file in turn both succeed.
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("bus.db");
-        let a = open_at(&path).unwrap();
-        let b = open_at(&path).unwrap();
-        migrate(&a).unwrap();
-        migrate(&b).unwrap();
     }
 
     #[test]

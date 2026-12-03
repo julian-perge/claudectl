@@ -423,9 +423,8 @@ pub fn is_request(t: MessageType) -> bool {
 /// answer. Sent up to `attempts` times when no answer comes: an older
 /// authority keeps one reply handle per peer, so a concurrent request from
 /// this machine can take ours there, and a retry is safe because a claim
-/// names its lease id. The
-/// CLI uses `REQUEST_ATTEMPTS` and `REQUEST_TIMEOUT`; the lease hook uses less,
-/// because it runs inside a tool call.
+/// names its lease id. The CLI uses `REQUEST_ATTEMPTS` and `REQUEST_TIMEOUT`;
+/// the lease hook uses less, because it runs inside a tool call.
 ///
 /// `sent` is set once the request has gone to the authority. When it was sent
 /// and no attempt got an answer, the error starts with `NO_ANSWER`, even if a
