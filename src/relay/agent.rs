@@ -255,6 +255,72 @@ pub fn log_paths_in(home: &Path, service: Service) -> (PathBuf, PathBuf) {
     (dir.join("agent.out.log"), dir.join("agent.err.log"))
 }
 
+/// Where `install` records the binary a service was last started from:
+/// `~/.claudectl/<service>/agent.binary`, beside the logs.
+pub fn binary_record_path_in(home: &Path, service: Service) -> PathBuf {
+    home.join(".claudectl")
+        .join(service.dir_name())
+        .join("agent.binary")
+}
+
+/// The binary's path, size and modification time. An upgrade that replaces
+/// the binary changes the size or the time, so a record that no longer matches
+/// means the service still runs the old build. `None` when the file cannot be
+/// read.
+pub fn binary_stamp(binary: &Path) -> Option<String> {
+    let meta = std::fs::metadata(binary).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    Some(format!("{} {} {mtime}", binary.display(), meta.len()))
+}
+
+/// Whether `install` can leave a service alone: it is loaded, its service file
+/// is what this install would write, and it was started from the binary as it
+/// is now. A service installed before the record existed has none, so the next
+/// install restarts it once.
+pub fn up_to_date(
+    loaded: bool,
+    on_disk: Option<&[u8]>,
+    rendered: &[u8],
+    recorded: Option<&str>,
+    current: Option<&str>,
+) -> bool {
+    loaded && on_disk == Some(rendered) && current.is_some() && recorded.map(str::trim) == current
+}
+
+/// The checks of [`up_to_date`] for one service on this machine, and the stamp
+/// to record once the service has started.
+fn installed_state(
+    service: Service,
+    path: &Path,
+    rendered: &[u8],
+    binary: &Path,
+) -> (bool, Option<String>) {
+    let record = binary_record_path_in(&claudectl_core::helpers::dirs_home(), service);
+    let stamp = binary_stamp(binary);
+    let fresh = up_to_date(
+        is_loaded(service),
+        std::fs::read(path).ok().as_deref(),
+        rendered,
+        std::fs::read_to_string(&record).ok().as_deref(),
+        stamp.as_deref(),
+    );
+    (fresh, stamp)
+}
+
+/// Write the stamp of the binary the service now runs. A failed write only
+/// means the next install restarts the service once more.
+fn record_binary(service: Service, stamp: Option<&str>) {
+    let record = binary_record_path_in(&claudectl_core::helpers::dirs_home(), service);
+    if let (Some(stamp), Some(dir)) = (stamp, record.parent()) {
+        let _ = std::fs::create_dir_all(dir).and_then(|()| std::fs::write(&record, stamp));
+    }
+}
+
 /// Escape text for an XML character-data position.
 ///
 /// A home directory can contain `&` or `<`, and an unescaped one produces a
@@ -444,13 +510,14 @@ pub fn install(cfg: &ServiceConfig) -> Result<PathBuf, String> {
 
     let rendered = render_plist(&binary, cfg);
 
-    // Nothing to do if this exact service is already installed and running.
-    // Without this, adding the headless service with `--headless` would also
-    // tear down and restart a relay that nothing had changed about — a side
-    // effect the caller never asked for, on the one process that is supposed
-    // to stay up.
-    if is_loaded(service) && std::fs::read_to_string(&path).is_ok_and(|on_disk| on_disk == rendered)
-    {
+    // Nothing to do if this exact service is already installed and running
+    // the current binary. Without this, adding the headless service with
+    // `--headless` would also tear down and restart a relay that nothing had
+    // changed about — a side effect the caller never asked for, on the one
+    // process that is supposed to stay up. A binary replaced by an upgrade is
+    // a change, so re-running after an upgrade restarts the service.
+    let (fresh, stamp) = installed_state(service, &path, rendered.as_bytes(), &binary);
+    if fresh {
         return Ok(path);
     }
 
@@ -464,6 +531,7 @@ pub fn install(cfg: &ServiceConfig) -> Result<PathBuf, String> {
     std::fs::write(&path, rendered).map_err(|e| format!("write {}: {e}", path.display()))?;
 
     bootstrap(&path)?;
+    record_binary(service, stamp.as_deref());
     Ok(path)
 }
 
@@ -629,10 +697,11 @@ pub fn install(cfg: &ServiceConfig) -> Result<PathBuf, String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
 
     let rendered = render_unit(&binary, cfg);
-    // See the launchd side: an unchanged unit that is already enabled is left
-    // strictly alone, so installing one service never restarts the other.
-    if is_loaded(service) && std::fs::read_to_string(&path).is_ok_and(|on_disk| on_disk == rendered)
-    {
+    // See the launchd side: an unchanged unit that is already enabled and runs
+    // the current binary is left strictly alone, so installing one service
+    // never restarts the other.
+    let (fresh, stamp) = installed_state(service, &path, rendered.as_bytes(), &binary);
+    if fresh {
         return Ok(path);
     }
 
@@ -647,14 +716,19 @@ pub fn install(cfg: &ServiceConfig) -> Result<PathBuf, String> {
             String::from_utf8_lossy(&reload.stderr).trim()
         ));
     }
-    let enable = systemctl(&["enable", "--now", service.unit_name()])?;
-    if !enable.status.success() {
-        return Err(format!(
-            "systemctl --user enable --now {} failed: {}",
-            service.unit_name(),
-            String::from_utf8_lossy(&enable.stderr).trim()
-        ));
+    // `enable --now` does not restart a service that already runs, so the old
+    // process would keep running. `restart` also starts a stopped one.
+    for verb in ["enable", "restart"] {
+        let out = systemctl(&[verb, service.unit_name()])?;
+        if !out.status.success() {
+            return Err(format!(
+                "systemctl --user {verb} {} failed: {}",
+                service.unit_name(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
     }
+    record_binary(service, stamp.as_deref());
 
     // Without lingering, the user manager stops at logout and takes the
     // service with it — which is the whole point of installing one. It needs
@@ -874,9 +948,11 @@ pub fn install(cfg: &ServiceConfig) -> Result<PathBuf, String> {
     // Task Scheduler reads the XML as UTF-16, as its declaration says.
     let mut bytes = vec![0xFF, 0xFE];
     bytes.extend(rendered.encode_utf16().flat_map(u16::to_le_bytes));
-    // See the launchd side: an unchanged task that is registered is left
-    // alone, so installing one service never restarts the other.
-    if is_loaded(service) && std::fs::read(&path).is_ok_and(|on_disk| on_disk == bytes) {
+    // See the launchd side: an unchanged task that is registered and runs the
+    // current binary is left alone, so installing one service never restarts
+    // the other.
+    let (fresh, stamp) = installed_state(service, &path, &bytes, &binary);
+    if fresh {
         return Ok(path);
     }
     std::fs::write(&path, &bytes).map_err(|e| format!("write {}: {e}", path.display()))?;
@@ -906,6 +982,7 @@ pub fn install(cfg: &ServiceConfig) -> Result<PathBuf, String> {
             ));
         }
     }
+    record_binary(service, stamp.as_deref());
     Ok(path)
 }
 
@@ -939,6 +1016,56 @@ mod tests {
     /// [`plist_path_in`].
     fn home() -> PathBuf {
         PathBuf::from("/Users/testuser")
+    }
+
+    #[test]
+    fn each_service_records_its_binary_beside_its_logs() {
+        let relay = binary_record_path_in(&home(), Service::Relay);
+        assert_eq!(
+            relay.parent(),
+            log_paths_in(&home(), Service::Relay).0.parent()
+        );
+        assert_ne!(relay, binary_record_path_in(&home(), Service::Headless));
+    }
+
+    #[test]
+    fn a_replaced_binary_gets_a_new_stamp() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("claudectl");
+        std::fs::write(&bin, b"old build").unwrap();
+        let old = binary_stamp(&bin).unwrap();
+        assert_eq!(binary_stamp(&bin).as_deref(), Some(old.as_str()));
+        std::fs::write(&bin, b"the new build").unwrap();
+        assert_ne!(binary_stamp(&bin).unwrap(), old);
+        assert_eq!(binary_stamp(&tmp.path().join("missing")), None);
+    }
+
+    #[test]
+    fn a_service_is_left_alone_only_when_nothing_changed() {
+        let file: &[u8] = b"<plist/>";
+        let now = Some("/bin/claudectl 10 1");
+        assert!(up_to_date(
+            true,
+            Some(file),
+            file,
+            Some("/bin/claudectl 10 1\n"),
+            now
+        ));
+        // Not loaded, or a different service file.
+        assert!(!up_to_date(false, Some(file), file, now, now));
+        assert!(!up_to_date(true, None, file, now, now));
+        assert!(!up_to_date(true, Some(b"<old/>"), file, now, now));
+        // The binary changed since the service started, or nothing says which
+        // binary it started from.
+        assert!(!up_to_date(
+            true,
+            Some(file),
+            file,
+            Some("/bin/claudectl 9 0"),
+            now
+        ));
+        assert!(!up_to_date(true, Some(file), file, None, now));
+        assert!(!up_to_date(true, Some(file), file, now, None));
     }
 
     #[test]

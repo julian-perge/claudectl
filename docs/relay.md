@@ -268,7 +268,7 @@ Neither check nags a machine that deliberately installed no service: not-install
 
 Details worth knowing:
 
-- **Re-run `install-agent` to change anything.** It rewrites the service definition and reloads it, so changing a port or picking up a `brew upgrade` is one command.
+- **Re-run `install-agent` to change anything.** It rewrites the service definition and restarts the service, so changing a port or picking up a `brew upgrade` is one command. It leaves a running service alone when neither its definition nor the `claudectl` binary changed, so adding `--headless` does not restart the relay. It keeps the binary's size and time in `~/.claudectl/<relay|headless>/agent.binary` to see a change.
 - **Re-running changes nothing when nothing changed.** An already-running service whose definition is byte-identical is left strictly alone, so adding `--headless` does not restart a relay you did not ask it to touch.
 - **Uninstall never leaves an orphan.** The plist is removed even if unloading complains — an orphaned plist that keeps resurrecting a service you thought you removed is the usual way this feature goes wrong. `agent-status` also detects the reverse case (loaded, plist missing) and tells you to run `uninstall-agent`.
 - **`--auth-token` lands in the plist**, under `~/Library/LaunchAgents`, readable by your user. The install output says so when you pass one.
@@ -671,7 +671,7 @@ Three things to know:
 
 - **An unnamed hive advertises nothing.** No `hive` key is added to the datagram at all, so an unnamed machine sends exactly what it always sent and does not appear in `hive discover` — only in `relay discover`.
 - **The policy advertised is the effective one.** A hand-edited `open` that was never confirmed goes on the wire as `invite`. The consent check lives in the stored record, not in the CLI, precisely so this path cannot leak it.
-- **Renaming takes a relay restart.** The identity is read once at startup, like the index in `query serve`. If you run the launchd agent, `relay install-agent` again (or `launchctl kickstart -k`) picks up the new name.
+- **Renaming takes a relay restart.** The identity is read once at startup, like the index in `query serve`. If you run the launchd agent, `launchctl kickstart -k gui/$(id -u)/io.claudectl.relay` picks up the new name. `relay install-agent` does not, because neither the service definition nor the binary changed.
 
 Peer and unit counts are advisory — they are snapshots from whenever the announcer last ticked, at most one interval old.
 
