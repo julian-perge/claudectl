@@ -38,6 +38,8 @@ pub enum BusCommand {
     Send {
         /// Recipient role. A name no role has bound is queued with a
         /// warning; `bus route <path>` sends to whoever owns a path instead.
+        /// `role@peer` sends to a role on another machine through the bus
+        /// hub (`[relay] lease_authority`) when the hub knows that peer.
         to: String,
         /// Message body. A leading "/" is neutralized at the boundary.
         body: String,
@@ -364,6 +366,55 @@ fn dispatch_send(
     policy::validate_body(body, DEFAULT_MAX_BODY_BYTES).map_err(|e| e.to_string())?;
     let sanitized = policy::sanitize_body(body);
     let conn = store::open()?;
+    // #528: `role@peer` goes through the bus hub when the hub knows the
+    // peer. An unknown peer falls back to the local role of that full name.
+    #[cfg(feature = "relay")]
+    let local_name;
+    #[cfg(feature = "relay")]
+    let to = match to {
+        Some(address) => match crate::relay::busfwd::plan_for(&conn, address)? {
+            crate::relay::busfwd::Plan::Local(name) => {
+                local_name = name;
+                Some(local_name.as_str())
+            }
+            crate::relay::busfwd::Plan::Remote(addr) => {
+                let handed = crate::relay::busfwd::send(
+                    &addr,
+                    &crate::relay::busfwd::Outgoing {
+                        subject,
+                        msg_type,
+                        body: &sanitized,
+                        priority,
+                        sender_role: from,
+                        thread_id: None,
+                        hop: 1,
+                    },
+                )?;
+                if let Some(w) = handed.warning(&addr) {
+                    eprintln!("warning: {w}");
+                }
+                match handed.outcome {
+                    crate::relay::busfwd::Outcome::UnknownPeer => Some(address),
+                    crate::relay::busfwd::Outcome::Refused(r) => {
+                        return Err(format!(
+                            "the bus hub {} refused the message: {r}",
+                            handed.hub
+                        ));
+                    }
+                    outcome => {
+                        println!(
+                            "{} {} -> {addr} via {}",
+                            outcome.as_str(),
+                            handed.forward_id,
+                            handed.hub
+                        );
+                        return Ok(());
+                    }
+                }
+            }
+        },
+        None => None,
+    };
     // Same resolution as the MCP `publish` tool (#596): a path goes to its
     // owner or is refused; a name nobody has bound is queued with a warning.
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));

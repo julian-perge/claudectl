@@ -13,6 +13,9 @@
 //! implemented — see the build order in `docs/AGENT_BUS.md` §12.
 
 pub mod cli;
+/// The bus between machines (#528). Only the relay reads and writes it.
+#[cfg(feature = "relay")]
+pub mod forwards;
 pub mod mcp;
 pub mod policy;
 pub mod roles;

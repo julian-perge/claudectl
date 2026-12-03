@@ -128,6 +128,12 @@ pub struct PublishResult {
     /// message is queued all the same and waits until one does; reserved
     /// roles (`supervisor`, `operator`) can never be bound and never warn.
     pub warning: Option<String>,
+    /// The bus hub that took a message for `role@peer` (#528). `None` for a
+    /// message queued on this machine.
+    pub hub: Option<String>,
+    /// The hub's answer for such a message: `sent`, `queued`, `delivered`,
+    /// `duplicate` or `unsupported`. `message_id` is then the forward id.
+    pub forward_outcome: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -394,7 +400,9 @@ impl BusServer {
         Ok(Json(ListAgentsResult { agents: out }))
     }
 
-    #[tool(description = "Publish a message to a recipient role's mailbox.")]
+    #[tool(
+        description = "Publish a message to a recipient role's mailbox. addressed_to = \"role@peer\" sends to a role on another machine through the bus hub, when the hub knows that peer."
+    )]
     async fn publish(
         &self,
         Parameters(args): Parameters<PublishArgs>,
@@ -426,12 +434,26 @@ impl BusServer {
         // `args.cwd` is only for the relative `addressed_to_path`; the
         // sender is still inferred from where the server runs, so passing a
         // cwd to route by cannot change who a message is signed as.
-        let (sender_role, recipient) = {
+        let (sender_role, recipient, remote) = {
             let conn = self.conn.lock().expect("bus db mutex poisoned");
             let sender = sender_for(&conn, args.sender_role.clone(), &Self::caller_cwd(None));
+            // #528: `role@peer` may name a role on another machine. The plan
+            // needs no network; the hub is asked after the rate limiter.
+            #[cfg(feature = "relay")]
+            let (addressed_to, remote) = match args.addressed_to.as_deref() {
+                Some(a) => match crate::relay::busfwd::plan_for(&conn, a)
+                    .map_err(|e| McpError::invalid_params(e, None))?
+                {
+                    crate::relay::busfwd::Plan::Local(name) => (Some(name), None),
+                    crate::relay::busfwd::Plan::Remote(addr) => (Some(a.to_string()), Some(addr)),
+                },
+                None => (None, None),
+            };
+            #[cfg(not(feature = "relay"))]
+            let (addressed_to, remote) = (args.addressed_to.clone(), None::<()>);
             let recipient = recipient_for(
                 &conn,
-                args.addressed_to.as_deref(),
+                addressed_to.as_deref(),
                 args.addressed_to_path.as_deref(),
                 &Self::caller_cwd(args.cwd.as_deref()),
             )
@@ -439,7 +461,7 @@ impl BusServer {
                 RecipientError::Invalid(msg) => McpError::invalid_params(msg, None),
                 RecipientError::Store(msg) => McpError::internal_error(msg, None),
             })?;
-            (sender, recipient)
+            (sender, recipient, remote)
         };
 
         // Rate limit per sender role. Anonymous sends (no role) skip the
@@ -459,12 +481,70 @@ impl BusServer {
             }
         }
 
-        // Past the limiter: now the probes that cost a session scan.
-        let recipient = recipient.check_presence(&LivePresence);
-
         let sanitized_body = policy::sanitize_body(&args.body);
         let sanitized = sanitized_body != args.body;
         let priority = args.priority.as_deref().unwrap_or("normal");
+
+        // #528: hand a cross-machine message to the bus hub. The dial blocks,
+        // so it runs off the async thread. A peer the hub does not know falls
+        // through to the local role of the full name, as before #528.
+        #[cfg_attr(not(feature = "relay"), allow(unused_mut))]
+        let mut note: Option<String> = None;
+        #[cfg(feature = "relay")]
+        if let Some(addr) = remote {
+            use crate::relay::busfwd;
+            let (subject, msg_type, body, prio) = (
+                args.subject.clone(),
+                args.msg_type.clone(),
+                sanitized_body.clone(),
+                priority.to_string(),
+            );
+            let (sender, thread) = (sender_role.clone(), args.thread_id.clone());
+            let target = addr.clone();
+            let handed = tokio::task::spawn_blocking(move || {
+                busfwd::send(
+                    &target,
+                    &busfwd::Outgoing {
+                        subject: &subject,
+                        msg_type: &msg_type,
+                        body: &body,
+                        priority: &prio,
+                        sender_role: sender.as_deref(),
+                        thread_id: thread.as_deref(),
+                        hop: outgoing_hop,
+                    },
+                )
+            })
+            .await
+            .map_err(|e| McpError::internal_error(e.to_string(), None))?
+            .map_err(|e| McpError::internal_error(e, None))?;
+            let warning = handed.warning(&addr);
+            match handed.outcome {
+                busfwd::Outcome::UnknownPeer => note = warning,
+                busfwd::Outcome::Refused(r) => {
+                    return Err(McpError::invalid_params(
+                        format!("the bus hub {} refused the message: {r}", handed.hub),
+                        None,
+                    ));
+                }
+                outcome => {
+                    return Ok(Json(PublishResult {
+                        message_id: handed.forward_id,
+                        sanitized,
+                        hop_count: outgoing_hop,
+                        addressed_to: Some(addr.to_string()),
+                        warning,
+                        hub: Some(handed.hub),
+                        forward_outcome: Some(outcome.as_str().to_string()),
+                    }));
+                }
+            }
+        }
+        #[cfg(not(feature = "relay"))]
+        let _ = remote;
+
+        // Past the limiter: now the probes that cost a session scan.
+        let recipient = recipient.check_presence(&LivePresence);
 
         let conn = self.conn.lock().expect("bus db mutex poisoned");
         let id = store::insert_message(
@@ -484,7 +564,9 @@ impl BusServer {
             sanitized,
             hop_count: outgoing_hop,
             addressed_to: recipient.role,
-            warning: recipient.warning,
+            warning: note.or(recipient.warning),
+            hub: None,
+            forward_outcome: None,
         }))
     }
 

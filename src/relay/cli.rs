@@ -430,6 +430,18 @@ fn cmd_serve(
         None => {}
     }
 
+    // The bus between machines (#528). The lease authority is also the bus
+    // hub, because it is the always-on peer every machine is paired with.
+    #[cfg(feature = "bus")]
+    let mut bus_bridge =
+        super::busfwd::Bridge::new(identity.as_str(), relay_cfg.lease_authority.as_deref());
+    #[cfg(feature = "bus")]
+    let bus_directory = super::busfwd::LocalDirectory::new(identity.as_str());
+    #[cfg(feature = "bus")]
+    if bus_bridge.is_hub() {
+        println!("Bus: this machine is the bus hub for role@peer addresses");
+    }
+
     // #464: listening is not enough. Two machines that both only serve would
     // each wait for the other forever, so dial the peers we already know.
     // Advertise our listening port so peers can dial us back (#484), but
@@ -681,6 +693,17 @@ fn cmd_serve(
                     for (target, out_msg) in out {
                         let _ = reg.send_to(target.as_str(), &out_msg);
                     }
+                    continue;
+                }
+                #[cfg(feature = "bus")]
+                if let Some(out) = bus_bridge.handle_inbound(
+                    &from_peer,
+                    &msg,
+                    &*reg,
+                    &bus_directory,
+                    super::epoch_ms(),
+                ) {
+                    send_bus_out(&reg, Some(&replies), out);
                     continue;
                 }
                 // Fleet leases (#569). A request arrives on a one-shot
@@ -1064,6 +1087,15 @@ fn cmd_serve(
                 hive.sync_if_due(std::time::Instant::now(), reg.connected_peers())
             {
                 let _ = reg.send_to(target.as_str(), &sync_msg);
+            }
+
+            // #528: the hub sends what it queued for a peer once that peer is
+            // connected. A timer, like the hive sync above, because the mesh
+            // has no event for a peer that has just connected.
+            #[cfg(feature = "bus")]
+            {
+                let out = bus_bridge.flush_if_due(std::time::Instant::now(), &*reg);
+                send_bus_out(&reg, None, out);
             }
 
             // #506: a paired peer that moved announces itself from its new
@@ -1551,6 +1583,17 @@ fn run_connect_loop(registry: &Arc<Mutex<PeerRegistry>>, identity: &str) {
         r.store(false, std::sync::atomic::Ordering::Relaxed);
     });
     let identity = super::PeerId(identity.to_string());
+    // #528: a foreground link also takes bus messages from the hub, or the
+    // hub's forward would reach the `_` arm below and be lost.
+    #[cfg(feature = "bus")]
+    let mut bus_bridge = {
+        let hub = crate::config::Config::load()
+            .relay
+            .and_then(|r| r.lease_authority);
+        super::busfwd::Bridge::new(identity.as_str(), hub.as_deref())
+    };
+    #[cfg(feature = "bus")]
+    let bus_directory = super::busfwd::LocalDirectory::new(identity.as_str());
 
     // A machine that only connects out still advertises its own sessions, so
     // the fleet view is symmetric regardless of which side dialled.
@@ -1571,6 +1614,17 @@ fn run_connect_loop(registry: &Arc<Mutex<PeerRegistry>>, identity: &str) {
                     for (target, out_msg) in out {
                         let _ = reg.send_to(target.as_str(), &out_msg);
                     }
+                    continue;
+                }
+                #[cfg(feature = "bus")]
+                if let Some(out) = bus_bridge.handle_inbound(
+                    peer_id,
+                    msg,
+                    &*reg,
+                    &bus_directory,
+                    super::epoch_ms(),
+                ) {
+                    send_bus_out(&reg, None, out);
                     continue;
                 }
                 match msg.msg_type {
@@ -1618,6 +1672,12 @@ fn run_connect_loop(registry: &Arc<Mutex<PeerRegistry>>, identity: &str) {
                 let _ = reg.send_to(target.as_str(), &sync_msg);
             }
 
+            #[cfg(feature = "bus")]
+            {
+                let out = bus_bridge.flush_if_due(std::time::Instant::now(), &*reg);
+                send_bus_out(&reg, None, out);
+            }
+
             let events = reg.tick(identity.as_str(), Some(local_feed.sessions()));
             for event in events {
                 match event {
@@ -1644,6 +1704,36 @@ fn run_connect_loop(registry: &Arc<Mutex<PeerRegistry>>, identity: &str) {
         }
     }
     println!("\nDisconnected.");
+}
+
+/// Send what the bus bridge produced. An answer to a sender goes back on its
+/// one-shot link when there is one, with the registry as the fallback, as a
+/// lease answer does. `replies` is `None` in a loop with no listener.
+#[cfg(feature = "bus")]
+fn send_bus_out(
+    reg: &PeerRegistry,
+    replies: Option<&super::transient::TransientReplies>,
+    out: Vec<super::busfwd::Out>,
+) {
+    for item in out {
+        let (to, msg, one_shot) = match item {
+            super::busfwd::Out::Reply(to, msg) => (to, msg, true),
+            super::busfwd::Out::Link(to, msg) => (to, msg, false),
+        };
+        let sent = match replies {
+            Some(r) if one_shot => r
+                .reply(&to, &msg)
+                .or_else(|_| reg.send_to(to.as_str(), &msg)),
+            _ => reg.send_to(to.as_str(), &msg),
+        };
+        if let Err(e) = sent {
+            println!(
+                "[{}] could not send {:?} to {to}: {e}",
+                crate::logger::timestamp_now(),
+                msg.msg_type
+            );
+        }
+    }
 }
 
 /// Try to connect using a specific PSK. Returns Ok(registry) on success.

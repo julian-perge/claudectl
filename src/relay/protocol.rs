@@ -720,6 +720,8 @@ mod tests {
             LeaseRelease,
             LeaseList,
             LeaseResult,
+            BusForward,
+            BusForwardResult,
         ];
         for t in all {
             match t {
@@ -727,7 +729,7 @@ mod tests {
                 | TaskStatus | TaskHandoff | TaskInterrupt | KnowledgeSync | KnowledgeRequest
                 | KnowledgeSnapshot | HiveJoinRequest | HiveJoinResult | KnowledgeRejected
                 | SessionTransfer | SessionReceived | LeaseClaim | LeaseRelease | LeaseList
-                | LeaseResult => {}
+                | LeaseResult | BusForward | BusForwardResult => {}
                 Unknown => unreachable!("never sent"),
             }
             let msg = RelayMessage {

@@ -44,7 +44,26 @@ pub const HEADROOM: &str = "headroom";
 /// so the supervisor refuses to send one to a peer that didn't agree this.
 pub const SUPERVISED_TASK: &str = "supervised-task";
 
+/// This peer understands `bus_forward` and `bus_forward_result` (#528): it
+/// takes a bus message for one of its roles from the bus hub and puts it in
+/// its own `bus.db`, or, on the hub, takes one from a sender and passes it on.
+/// Only a build with the `bus` feature has a `bus.db`, so only such a build
+/// advertises this.
+#[cfg(feature = "bus")]
+pub const BUS_FORWARD: &str = "bus-forward";
+
 /// Every feature this build supports.
+#[cfg(feature = "bus")]
+const LOCAL: &[&str] = &[
+    UNKNOWN_OK,
+    FRAME_BIN,
+    LEASE_FLEET,
+    HEADROOM,
+    SUPERVISED_TASK,
+    BUS_FORWARD,
+];
+/// Every feature this build supports.
+#[cfg(not(feature = "bus"))]
 const LOCAL: &[&str] = &[
     UNKNOWN_OK,
     FRAME_BIN,

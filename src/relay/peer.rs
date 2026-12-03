@@ -592,6 +592,35 @@ mod tests {
         (conn, rx)
     }
 
+    /// #528: the bus hub sends a queued message to a peer over the link that
+    /// peer dialled. This is what the queue relies on when the peer comes
+    /// back online and dials the hub.
+    #[cfg(feature = "bus")]
+    #[test]
+    fn the_acceptor_can_send_a_bus_forward_on_a_link_the_peer_dialled() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let psk = super::super::crypto::generate_psk();
+        let acceptor = std::thread::spawn(move || accept_like_the_listener(&listener, psk, None));
+        let (client, client_rx) = dial(addr, &psk);
+        let (server, _server_rx) = acceptor.join().unwrap();
+        assert!(client.features.has(super::super::features::BUS_FORWARD));
+        assert!(server.features.has(super::super::features::BUS_FORWARD));
+
+        let fwd = RelayMessage {
+            id: super::super::gen_msg_id(),
+            msg_type: super::super::MessageType::BusForward,
+            from_peer: "acceptor".into(),
+            timestamp: 0,
+            payload: serde_json::json!({"forward_id": "f1"}),
+        };
+        server.send(&fwd).unwrap();
+        let (_, got) = client_rx.recv_timeout(WAIT).unwrap();
+        assert_eq!(got.msg_type, super::super::MessageType::BusForward);
+        assert_eq!(got.payload["forward_id"], "f1");
+        client.shutdown();
+    }
+
     #[test]
     fn two_new_peers_agree_binary_and_exchange_compressed_frames_both_ways() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
