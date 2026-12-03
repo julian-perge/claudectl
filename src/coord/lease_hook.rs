@@ -156,8 +156,7 @@ pub struct State {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HeldLease {
     pub resource: String,
-    /// The repo root from `git rev-parse --show-toplevel`, through
-    /// `normalize_root`.
+    /// The repo root from `root_from_cdup`.
     pub repo_root: String,
     /// The folder as the shared-paths file lists it, with a trailing `/`.
     pub folder: String,
@@ -549,8 +548,22 @@ pub fn push_succeeded(response: &Value) -> bool {
 
 // ── Git ─────────────────────────────────────────────────────────────────
 
+#[cfg(test)]
+thread_local! {
+    /// The git a test runs instead of the one on PATH, on its own thread.
+    static TEST_GIT: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+fn git_program() -> PathBuf {
+    #[cfg(test)]
+    if let Some(git) = TEST_GIT.with(|g| g.borrow().clone()) {
+        return git;
+    }
+    PathBuf::from("git")
+}
+
 fn git_command(dir: &Path) -> Command {
-    let mut cmd = Command::new("git");
+    let mut cmd = Command::new(git_program());
     cmd.arg("-C")
         .arg(dir)
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -615,14 +628,19 @@ pub struct Located {
 
 /// Find the repo that holds `file`. The file and its folder may not exist
 /// yet, so git runs in the nearest folder that does.
+///
+/// The root comes from the folder git ran in and the relative `--show-cdup`,
+/// never from a path git prints. On Windows, the git of MSYS2 or Git for
+/// Windows' bash prints `/c/x` for `C:\x`, which a Windows program cannot
+/// open, and a hook's bash puts that git first on PATH.
 pub fn locate(file: &Path) -> Option<Located> {
     let mut dir = file.parent()?;
     while !dir.is_dir() {
         dir = dir.parent()?;
     }
-    let out = git(dir, &["rev-parse", "--show-toplevel", "--show-prefix"])?;
+    let out = git(dir, &["rev-parse", "--show-cdup", "--show-prefix"])?;
     let mut lines = out.lines();
-    let repo_root = normalize_root(lines.next()?);
+    let repo_root = root_from_cdup(dir, lines.next()?.trim());
     let prefix = lines.next().unwrap_or("").trim();
     let rest: Vec<String> = file
         .strip_prefix(dir)
@@ -634,6 +652,22 @@ pub fn locate(file: &Path) -> Option<Located> {
         repo_root,
         rel: format!("{prefix}{}", rest.join("/")),
     })
+}
+
+/// The repo root, from the folder git ran in and its `--show-cdup` output,
+/// which is empty at the root and `../` once per level below it.
+pub fn root_from_cdup(dir: &Path, cdup: &str) -> String {
+    let mut root = dir.to_path_buf();
+    for part in cdup.split(['/', '\\']) {
+        match part {
+            ".." => {
+                root.pop();
+            }
+            "" | "." => {}
+            other => root.push(other),
+        }
+    }
+    normalize_root(&root.to_string_lossy())
 }
 
 /// The shared folder an edit touches.
@@ -654,14 +688,29 @@ fn shared_target(file: &Path, case_insensitive: bool) -> Option<SharedTarget> {
     })
 }
 
+/// The full ref of the current branch's upstream, such as
+/// `refs/remotes/origin/main`. `None` on a detached HEAD or a branch without
+/// an upstream.
+///
+/// The hook does not write `@{u}`. The git in MSYS2's `/usr/bin`, which a
+/// hook's bash puts first on PATH on Windows, expands braces in the arguments
+/// a Windows program gives it, so git gets `@u`.
+fn upstream_ref(repo_root: &Path) -> Option<String> {
+    let branch = git(repo_root, &["symbolic-ref", "-q", "HEAD"])?;
+    let upstream = git(
+        repo_root,
+        &["for-each-ref", "--format=%(upstream)", branch.trim()],
+    )?;
+    let upstream = upstream.trim();
+    (!upstream.is_empty()).then(|| upstream.to_string())
+}
+
 /// The "pull first" notice: commits on the upstream of the current branch
 /// that touch `folder` and are not in `HEAD`. `None` when there are none or
 /// the branch has no upstream.
 pub fn pull_first_notice(repo_root: &Path, folder: &str) -> Option<String> {
-    let out = git(
-        repo_root,
-        &["log", "HEAD..@{u}", "--format=%h", "--", folder],
-    )?;
+    let range = format!("HEAD..{}", upstream_ref(repo_root)?);
+    let out = git(repo_root, &["log", &range, "--format=%h", "--", folder])?;
     let shas: Vec<&str> = out
         .lines()
         .map(str::trim)
@@ -681,10 +730,12 @@ pub fn pull_first_notice(repo_root: &Path, folder: &str) -> Option<String> {
 /// Whether every change to `folder` is on the upstream branch: no difference
 /// between the upstream and `HEAD`, and nothing uncommitted.
 pub fn folder_pushed(repo_root: &Path, folder: &str) -> bool {
-    git_ok(
-        repo_root,
-        &["diff", "--quiet", "@{u}", "HEAD", "--", folder],
-    ) && git(repo_root, &["status", "--porcelain", "--", folder])
+    upstream_ref(repo_root).is_some_and(|upstream| {
+        git_ok(
+            repo_root,
+            &["diff", "--quiet", &upstream, "HEAD", "--", folder],
+        )
+    }) && git(repo_root, &["status", "--porcelain", "--", folder])
         .is_some_and(|s| s.trim().is_empty())
 }
 
@@ -2220,5 +2271,70 @@ mod tests {
         };
         end_worker("s1", &ctx(dir.path(), 1_000, Some(&witness)));
         assert_eq!(*witness.seen.borrow(), Some(false));
+    }
+
+    #[test]
+    fn the_root_is_the_folder_git_ran_in_joined_with_the_cdup() {
+        let dir = Path::new("/home/x/repo/runtime/app");
+        assert_eq!(root_from_cdup(dir, "../../"), "/home/x/repo");
+        assert_eq!(root_from_cdup(dir, "../.."), "/home/x/repo");
+        assert_eq!(root_from_cdup(dir, ""), "/home/x/repo/runtime/app");
+        assert_eq!(
+            root_from_cdup(Path::new("/home/x/repo/"), ""),
+            "/home/x/repo"
+        );
+    }
+
+    /// MSYS2 git prints `/c/Users/...` for the top level. The cdup is relative
+    /// in every git build, so the root keeps the Windows drive.
+    #[cfg(windows)]
+    #[test]
+    fn the_root_keeps_the_windows_drive_with_any_git() {
+        let dir = Path::new(r"C:\Users\Jules\code\XboxXBERecomp\runtime\app");
+        assert_eq!(
+            root_from_cdup(dir, "../../"),
+            "c:/Users/Jules/code/XboxXBERecomp"
+        );
+        assert_eq!(
+            root_from_cdup(
+                Path::new("C:/Users/Jules/code/XboxXBERecomp/runtime"),
+                r"..\"
+            ),
+            "c:/Users/Jules/code/XboxXBERecomp"
+        );
+    }
+
+    /// The git in MSYS2's `/usr/bin` prints POSIX paths and expands braces in
+    /// its arguments. When it is on this machine, `locate`, the git check and
+    /// the push check must work with it as they do with any other git.
+    #[cfg(windows)]
+    #[test]
+    fn the_git_checks_work_with_msys_git() {
+        let msys_git = PathBuf::from(r"C:\msys64\usr\bin\git.exe");
+        if !msys_git.exists() {
+            return;
+        }
+        let r = repos();
+        write(&r.b.join("sdk/a.h"), "changed by b\n");
+        run_git(&r.b, &["commit", "-am", "b changes sdk"]);
+        run_git(&r.b, &["push"]);
+        let sha = run_git(&r.b, &["rev-parse", "--short", "HEAD"]);
+
+        TEST_GIT.with(|g| *g.borrow_mut() = Some(msys_git));
+        let loc = locate(&r.a.join("sdk").join("new.h"));
+        let fetched = git_fetch(&r.a, Duration::from_secs(30));
+        let notice = pull_first_notice(&r.a, "sdk/");
+        let pushed = folder_pushed(&r.a, "other/");
+        TEST_GIT.with(|g| *g.borrow_mut() = None);
+
+        let loc = loc.unwrap();
+        assert_eq!(loc.rel, "sdk/new.h");
+        assert_eq!(
+            std::fs::canonicalize(&loc.repo_root).unwrap(),
+            std::fs::canonicalize(&r.a).unwrap()
+        );
+        assert!(fetched);
+        assert_eq!(notice, Some(format!("pull first: {sha} changed sdk/")));
+        assert!(pushed);
     }
 }
