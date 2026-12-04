@@ -214,7 +214,7 @@ fn status_print_session_with_default_permissions_waiting_on_bash_is_processing()
 }
 
 #[test]
-fn status_interactive_session_with_prompt_free_mode_waiting_on_bash_is_processing() {
+fn status_interactive_session_with_prompt_free_mode_waiting_on_bash_needs_input() {
     for args in [
         "--permission-mode auto",
         "--permission-mode=bypassPermissions",
@@ -222,7 +222,24 @@ fn status_interactive_session_with_prompt_free_mode_waiting_on_bash_is_processin
     ] {
         let mut s = pending_bash_session(args);
         monitor::infer_status(&mut s, "assistant", "tool_use", false);
-        assert_eq!(s.status, SessionStatus::Processing, "{args}");
+        assert_eq!(s.status, SessionStatus::NeedsInput, "{args}");
+    }
+}
+
+#[test]
+fn status_pending_ask_user_question_needs_input_in_every_mode() {
+    for args in [
+        "",
+        "--permission-mode auto",
+        "--dangerously-skip-permissions",
+        "--print --output-format json --permission-mode auto /goal check it",
+        "-p do the task",
+    ] {
+        let mut s = pending_bash_session(args);
+        s.pending_tool_name = Some("AskUserQuestion".into());
+        s.pending_tool_input = None;
+        monitor::infer_status(&mut s, "assistant", "tool_use", false);
+        assert_eq!(s.status, SessionStatus::NeedsInput, "{args:?}");
     }
 }
 
