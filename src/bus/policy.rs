@@ -113,9 +113,6 @@ pub fn validate_hop_count(hop: u32, max: u32) -> Result<(), PolicyError> {
     }
 }
 
-/// Reject reserved names at the binding boundary. Case-insensitive so
-/// `Supervisor` and `SUPERVISOR` are also blocked — SQLite role lookups
-/// are case-sensitive, but human typos shouldn't yield a hostile bind.
 /// Refuse a recipient that is Claude Code's own address for a session
 /// (`cc-msg-…`, also as `cc-msg-…@peer`). No role is ever bound to such a
 /// name, so a bus message to it would only wait in a mailbox (#13).
@@ -127,6 +124,9 @@ pub fn check_not_session_address(name: &str) -> Result<(), PolicyError> {
     Ok(())
 }
 
+/// Reject reserved names at the binding boundary. Case-insensitive so
+/// `Supervisor` and `SUPERVISOR` are also blocked — SQLite role lookups
+/// are case-sensitive, but human typos shouldn't yield a hostile bind.
 pub fn validate_role_name(name: &str) -> Result<(), PolicyError> {
     let lower = name.to_ascii_lowercase();
     if RESERVED_ROLES.iter().any(|r| *r == lower) {

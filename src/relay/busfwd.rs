@@ -52,9 +52,11 @@ pub const RESEND_AFTER_MS: u64 = 60_000;
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long the hub holds its answer to a sender for the target's
-/// acknowledgement. The relay loops poll once a second, so a round trip
-/// takes up to about 3 s, and the answer must still come within the
-/// sender's `REQUEST_TIMEOUT`.
+/// acknowledgement. The hub and the target each handle messages once a
+/// second, so an acknowledgement usually comes back within 1 to 2 s. The hub
+/// checks for a hold that ran out once a second too, so even without an
+/// acknowledgement the sender gets its answer within about 3.5 s, inside its
+/// 5 s `REQUEST_TIMEOUT`.
 pub const HUB_ACK_WAIT_MS: u64 = 2_500;
 
 /// How many times a sender sends one forward before it gives up.
