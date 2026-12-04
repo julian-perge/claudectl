@@ -134,7 +134,9 @@ pub struct PublishResult {
     /// message queued on this machine.
     pub hub: Option<String>,
     /// The hub's answer for such a message: `sent`, `queued`, `delivered`,
-    /// `duplicate` or `unsupported`. `message_id` is then the forward id.
+    /// `delivered_unbound` (in the target's inbox, but no role is bound to
+    /// that name there; `warning` says how to read it), `duplicate` or
+    /// `unsupported`. `message_id` is then the forward id.
     pub forward_outcome: Option<String>,
 }
 
@@ -689,16 +691,15 @@ impl BusServer {
     ) -> Result<Json<ReadInboxResult>, McpError> {
         let mut conn = self.conn.lock().expect("bus db mutex poisoned");
         let cwd = Self::caller_cwd(None);
-        let resolved = match roles::resolve(&conn, args.role.as_deref(), &cwd)
-            .map_err(|e| McpError::internal_error(e, None))?
-        {
-            RoleResolution::Resolved(r) => r.name,
-            _ => {
-                return Ok(Json(ReadInboxResult {
-                    role: None,
-                    messages: vec![],
-                }));
-            }
+        // A name the caller gave is read even when no role is bound to it,
+        // as `bus inbox --role` does (#13).
+        let resolution = roles::resolve(&conn, args.role.as_deref(), &cwd)
+            .map_err(|e| McpError::internal_error(e, None))?;
+        let Some(resolved) = resolution.mailbox().map(str::to_string) else {
+            return Ok(Json(ReadInboxResult {
+                role: None,
+                messages: vec![],
+            }));
         };
         let rows = if args.peek {
             store::peek_inbox(&conn, &resolved, args.since.as_deref())
@@ -847,6 +848,8 @@ pub fn recipient_for(
             }
         }
         (Some(name), None) => {
+            policy::check_not_session_address(name)
+                .map_err(|e| RecipientError::Invalid(e.to_string()))?;
             let reserved = policy::RESERVED_ROLES.contains(&name);
             let (warning, binding) = if reserved {
                 (None, None)
@@ -855,7 +858,7 @@ pub fn recipient_for(
                     Some(row) => (None, binding_of(&row.role, row.pid, &row.cwd_selector)),
                     None => (
                         Some(format!(
-                            "no role '{name}' is bound; the message waits until one binds"
+                            "no role '{name}' is bound; the message waits in that mailbox until one binds, or until `claudectl bus inbox --role {name}` reads it"
                         )),
                         None,
                     ),

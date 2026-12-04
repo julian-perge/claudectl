@@ -1119,7 +1119,8 @@ fn cmd_serve(
             #[cfg(feature = "bus")]
             {
                 let out = bus_bridge.flush_if_due(std::time::Instant::now(), &*reg);
-                send_bus_out(&reg, None, out);
+                // A held answer to a sender goes back on its one-shot link.
+                send_bus_out(&reg, Some(&replies), out);
             }
 
             // #506: a paired peer that moved announces itself from its new

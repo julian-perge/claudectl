@@ -11,7 +11,9 @@
 //! 3. **Ambiguous** — multiple roles match; surface an `Ambiguous` resolution
 //!    so the caller is asked to pass `--role` explicitly.
 //! 4. **Unbound** — no match. The caller is told so; nothing is registered
-//!    on its behalf.
+//!    on its behalf. A name given with `--role` or `CLAUDECTL_BUS_ROLE` that
+//!    no role is bound to is `UnboundName`: it still names a mailbox, and
+//!    `bus inbox --role <name>` reads it (#13).
 //!
 //! The same selectors double as an *ownership map* (#596): a role bound to
 //! a subtree owns the work under it. `owner_of_path` picks the role with the
@@ -59,8 +61,43 @@ impl From<RoleRow> for Role {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RoleResolution {
     Resolved(Role),
-    Ambiguous { candidates: Vec<String> },
-    Unbound { cwd: String },
+    Ambiguous {
+        candidates: Vec<String>,
+    },
+    Unbound {
+        cwd: String,
+    },
+    /// The caller named a role (`--role` or `CLAUDECTL_BUS_ROLE`) that is not
+    /// bound. Messages sent to that name still wait in its mailbox.
+    UnboundName {
+        name: String,
+    },
+}
+
+impl RoleResolution {
+    /// The mailbox the caller reads: the bound role, or the name it gave
+    /// when no role is bound to it. `None` for an unbound or ambiguous cwd.
+    pub fn mailbox(&self) -> Option<&str> {
+        match self {
+            RoleResolution::Resolved(r) => Some(&r.name),
+            RoleResolution::UnboundName { name } => Some(name),
+            RoleResolution::Ambiguous { .. } | RoleResolution::Unbound { .. } => None,
+        }
+    }
+
+    /// Why no bound role answers, for a caller to show. `None` when one does.
+    pub fn note(&self) -> Option<String> {
+        match self {
+            RoleResolution::Resolved(_) => None,
+            RoleResolution::Ambiguous { candidates } => {
+                Some(format!("ambiguous: {}", candidates.join(", ")))
+            }
+            RoleResolution::Unbound { cwd } => Some(format!("unbound (cwd={cwd})")),
+            RoleResolution::UnboundName { name } => {
+                Some(format!("unbound (no role is bound to '{name}')"))
+            }
+        }
+    }
 }
 
 /// Who owns a path (#596). Its own type rather than a `RoleResolution`,
@@ -325,8 +362,8 @@ pub fn resolve_for_session(
 fn resolve_by_name(conn: &Connection, name: &str, _cwd: &Path) -> Result<RoleResolution, String> {
     match store::get_role(conn, name)? {
         Some(r) => Ok(RoleResolution::Resolved(r.into())),
-        None => Ok(RoleResolution::Unbound {
-            cwd: name.to_string(),
+        None => Ok(RoleResolution::UnboundName {
+            name: name.to_string(),
         }),
     }
 }
@@ -579,6 +616,18 @@ mod tests {
         let conn = open_memory();
         let r = resolve(&conn, None, &PathBuf::from("/nowhere")).unwrap();
         assert!(matches!(r, RoleResolution::Unbound { .. }));
+        assert_eq!(r.mailbox(), None);
+    }
+
+    #[test]
+    fn an_unbound_name_still_names_its_mailbox() {
+        let conn = open_memory();
+        let r = resolve(&conn, Some("ghost"), &PathBuf::from("/nowhere")).unwrap();
+        assert_eq!(r.mailbox(), Some("ghost"));
+        assert_eq!(
+            r.note().as_deref(),
+            Some("unbound (no role is bound to 'ghost')")
+        );
     }
 
     // ── ownership (#596) ──────────────────────────────────────────────────
