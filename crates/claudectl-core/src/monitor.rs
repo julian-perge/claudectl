@@ -402,8 +402,11 @@ pub fn infer_status(
         // Fallback: low CPU + age > 5s for cases where the tool was auto-approved
         // but JSONL hasn't caught up yet.
         let has_pending_tool = session.pending_tool_name.is_some();
+        let asks_the_user = session.pending_tool_name.as_deref() == Some("AskUserQuestion");
 
-        if session.cannot_stop_at_permission_prompt() {
+        if asks_the_user {
+            session.status = SessionStatus::NeedsInput;
+        } else if session.is_print_session() {
             session.status = SessionStatus::Processing;
         } else if session.cpu_percent < 2.0 && has_pending_tool {
             session.status = SessionStatus::NeedsInput;
