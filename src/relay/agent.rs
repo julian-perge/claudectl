@@ -378,7 +378,7 @@ pub fn render_plist_in(binary: &Path, cfg: &ServiceConfig, home: &Path) -> Strin
   <key>KeepAlive</key>
   <true/>
   <key>ProcessType</key>
-  <string>Background</string>
+  <string>Standard</string>
   <key>StandardOutPath</key>
   <string>{out}</string>
   <key>StandardErrorPath</key>
@@ -1189,6 +1189,21 @@ mod tests {
         // A plist launchd will actually parse.
         assert!(xml.starts_with("<?xml version=\"1.0\""), "{xml}");
         assert!(xml.trim_end().ends_with("</plist>"), "{xml}");
+    }
+
+    #[test]
+    fn both_plists_run_their_service_at_standard_priority() {
+        for cfg in [
+            ServiceConfig::Relay(AgentConfig::default()),
+            ServiceConfig::Headless(HeadlessConfig::default()),
+        ] {
+            let xml = render_plist_in(Path::new("/x/claudectl"), &cfg, &home());
+            assert!(
+                xml.contains("<key>ProcessType</key>\n  <string>Standard</string>"),
+                "{xml}"
+            );
+            assert!(!xml.contains("<string>Background</string>"), "{xml}");
+        }
     }
 
     #[test]

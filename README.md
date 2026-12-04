@@ -169,6 +169,7 @@ claudectl relay invite                # Generate an invite code
 claudectl relay join YCU-AIG-EAH-CC7-GUK-RYW-ZB4  # Join from another machine
 claudectl relay discover              # Scan LAN for nearby instances
 claudectl relay install-agent         # Keep the relay running across logout
+                                      # Run it again after an upgrade to rewrite the service
 
 # Run a relay on each machine, then see every session on either one
 claudectl relay serve                 # leave running on both machines

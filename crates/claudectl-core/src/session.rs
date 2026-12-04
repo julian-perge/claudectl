@@ -329,6 +329,18 @@ impl SubagentBreakdown {
 }
 
 impl ClaudeSession {
+    pub fn cannot_stop_at_permission_prompt(&self) -> bool {
+        let args: Vec<&str> = self.command_args.split_whitespace().collect();
+        let skips_prompts = |mode: &str| matches!(mode, "auto" | "bypassPermissions");
+        args.iter().enumerate().any(|(i, arg)| match *arg {
+            "--print" | "-p" | "--dangerously-skip-permissions" => true,
+            "--permission-mode" => args.get(i + 1).is_some_and(|m| skips_prompts(m)),
+            _ => arg
+                .strip_prefix("--permission-mode=")
+                .is_some_and(skips_prompts),
+        })
+    }
+
     pub fn from_raw(raw: RawSession) -> Self {
         let project_name = raw
             .cwd
