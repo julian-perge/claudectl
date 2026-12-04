@@ -118,7 +118,8 @@ pub const ROLE_ENV: &str = "CLAUDECTL_BUS_ROLE";
 
 /// Resolve the caller's role. Order:
 /// 1. `explicit` (CLI `--role`)
-/// 2. `CLAUDECTL_BUS_ROLE` env
+/// 2. `CLAUDECTL_BUS_ROLE` env, unless it is empty or an unexpanded
+///    `${...}` placeholder (see `role_from_env_value`)
 /// 3. **PID-binding** (#307) — any role bound to a pid in the caller's
 ///    ancestor chain (starting at the caller's parent — for the bus stdio
 ///    server, that's the Claude Code process).
@@ -128,13 +129,28 @@ pub fn resolve(
     explicit: Option<&str>,
     cwd: &Path,
 ) -> Result<RoleResolution, String> {
-    if let Some(name) = explicit {
+    resolve_with_env(conn, explicit, env_role().as_deref(), cwd)
+}
+
+pub fn env_role() -> Option<String> {
+    let value = std::env::var(ROLE_ENV).ok()?;
+    role_from_env_value(&value).map(str::to_string)
+}
+
+fn role_from_env_value(value: &str) -> Option<&str> {
+    let name = value.trim();
+    let unexpanded = name.starts_with("${") && name.ends_with('}');
+    (!name.is_empty() && !unexpanded).then_some(name)
+}
+
+fn resolve_with_env(
+    conn: &Connection,
+    explicit: Option<&str>,
+    env_role: Option<&str>,
+    cwd: &Path,
+) -> Result<RoleResolution, String> {
+    if let Some(name) = explicit.or(env_role) {
         return resolve_by_name(conn, name, cwd);
-    }
-    if let Ok(name) = std::env::var(ROLE_ENV) {
-        if !name.trim().is_empty() {
-            return resolve_by_name(conn, name.trim(), cwd);
-        }
     }
     if let Some(role) = resolve_by_pid_chain(conn, &ancestor_pids())? {
         return Ok(RoleResolution::Resolved(role));
@@ -628,6 +644,47 @@ mod tests {
             r.note().as_deref(),
             Some("unbound (no role is bound to 'ghost')")
         );
+    }
+
+    fn resolve_with_env_value(conn: &Connection, value: &str, cwd: &str) -> RoleResolution {
+        resolve_with_env(conn, None, role_from_env_value(value), &PathBuf::from(cwd)).unwrap()
+    }
+
+    #[test]
+    fn an_unexpanded_env_placeholder_falls_through_to_cwd() {
+        let conn = open_memory();
+        upsert_role(&conn, "recomp-lead", "/work/recomp", None, None).unwrap();
+        let r = resolve_with_env_value(&conn, "${CLAUDECTL_BUS_ROLE}", "/work/recomp");
+        assert!(matches!(r, RoleResolution::Resolved(role) if role.name == "recomp-lead"));
+    }
+
+    #[test]
+    fn an_empty_env_role_falls_through_to_cwd() {
+        let conn = open_memory();
+        upsert_role(&conn, "recomp-lead", "/work/recomp", None, None).unwrap();
+        for value in ["", "  "] {
+            let r = resolve_with_env_value(&conn, value, "/work/recomp");
+            assert!(matches!(r, RoleResolution::Resolved(role) if role.name == "recomp-lead"));
+        }
+    }
+
+    #[test]
+    fn a_real_env_role_wins_over_cwd() {
+        let conn = open_memory();
+        upsert_role(&conn, "recomp-lead", "/work/recomp", None, None).unwrap();
+        upsert_role(&conn, "planner", "/work/plan", None, None).unwrap();
+        let r = resolve_with_env_value(&conn, " planner ", "/work/recomp");
+        assert!(matches!(r, RoleResolution::Resolved(role) if role.name == "planner"));
+    }
+
+    #[test]
+    fn an_explicit_role_wins_over_the_env_role() {
+        let conn = open_memory();
+        upsert_role(&conn, "planner", "/work/plan", None, None).unwrap();
+        upsert_role(&conn, "impl", "/work/impl", None, None).unwrap();
+        let r =
+            resolve_with_env(&conn, Some("impl"), Some("planner"), &PathBuf::from("/x")).unwrap();
+        assert!(matches!(r, RoleResolution::Resolved(role) if role.name == "impl"));
     }
 
     // ── ownership (#596) ──────────────────────────────────────────────────
