@@ -761,7 +761,7 @@ mod tests {
     #[test]
     fn an_unbound_cwd_still_reads_no_mailbox() {
         // A role in the environment would be read instead of the cwd.
-        if std::env::var(roles::ROLE_ENV).is_ok() {
+        if roles::env_role().is_some() {
             return;
         }
         let mut conn = store::open_memory();
