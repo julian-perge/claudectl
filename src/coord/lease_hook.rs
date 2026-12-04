@@ -664,7 +664,8 @@ pub fn locate(file: &Path) -> Option<Located> {
             return None;
         }
         repo_root = if cfg!(windows) {
-            normalize_root(&msys_path_to_windows(toplevel))
+            let msys = msys_root(&git_program()).map(|p| p.to_string_lossy().into_owned());
+            normalize_root(&msys_path_to_windows(toplevel, msys.as_deref()))
         } else {
             normalize_root(toplevel)
         };
@@ -690,16 +691,25 @@ fn same_folder(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// `/c/Users/x` as `C:/Users/x`: a path as MSYS2 git prints it, in the form a
-/// Windows program can open. Any other path is returned as it is.
-pub fn msys_path_to_windows(path: &str) -> String {
+/// A path as MSYS2 git prints it, in the form a Windows program can open.
+/// `/c/Users/x` becomes `C:/Users/x`. A path inside the MSYS2 install, such
+/// as `/tmp/x` for `C:\msys64\tmp\x`, becomes `msys_root` plus the path.
+/// Any other path, or a path with no drive letter when `msys_root` is None,
+/// is returned as it is.
+pub fn msys_path_to_windows(path: &str, msys_root: Option<&str>) -> String {
     let bytes = path.as_bytes();
     let is_drive = bytes.len() >= 2
         && bytes[0] == b'/'
         && bytes[1].is_ascii_alphabetic()
         && (bytes.len() == 2 || bytes[2] == b'/');
     if !is_drive {
-        return path.to_string();
+        return match msys_root {
+            Some(root) if path.starts_with('/') => {
+                let root = root.replace('\\', "/");
+                format!("{}{path}", root.trim_end_matches('/'))
+            }
+            _ => path.to_string(),
+        };
     }
     let drive = (bytes[1] as char).to_ascii_uppercase();
     let rest = &path[2..];
@@ -708,6 +718,39 @@ pub fn msys_path_to_windows(path: &str) -> String {
     } else {
         format!("{drive}:{rest}")
     }
+}
+
+/// The MSYS2 install that `git` belongs to, such as `C:\msys64` for
+/// `C:\msys64\usr\bin\git.exe`. A bare name is looked up on PATH, as
+/// `Command` does. None for a git that is not in a `usr\bin` folder, such as
+/// a native Windows git, which prints Windows paths.
+fn msys_root(git: &Path) -> Option<PathBuf> {
+    let exe = if git.parent().is_some_and(|p| !p.as_os_str().is_empty()) {
+        git.to_path_buf()
+    } else {
+        find_on_path(git)?
+    };
+    let bin = exe.parent()?;
+    let usr = bin.parent()?;
+    let is_usr_bin = bin.file_name()?.eq_ignore_ascii_case("bin")
+        && usr.file_name()?.eq_ignore_ascii_case("usr");
+    if !is_usr_bin {
+        return None;
+    }
+    usr.parent().map(Path::to_path_buf)
+}
+
+/// The first file on PATH named `name`, with `.exe` added when it has no
+/// extension.
+fn find_on_path(name: &Path) -> Option<PathBuf> {
+    let name = if name.extension().is_none() && cfg!(windows) {
+        name.with_extension("exe")
+    } else {
+        name.to_path_buf()
+    };
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|dir| dir.join(&name))
+        .find(|p| p.is_file())
 }
 
 /// The repo root, from the folder git ran in and its `--show-cdup` output,
@@ -2470,19 +2513,46 @@ mod tests {
 
     #[test]
     fn an_msys_path_becomes_a_windows_path() {
-        assert_eq!(msys_path_to_windows("/c/Users/x/repo"), "C:/Users/x/repo");
-        assert_eq!(msys_path_to_windows("/d"), "D:/");
-        assert_eq!(msys_path_to_windows("/c/"), "C:/");
-        assert_eq!(msys_path_to_windows("C:/Users/x"), "C:/Users/x");
-        assert_eq!(msys_path_to_windows("/cd/x"), "/cd/x");
-        assert_eq!(msys_path_to_windows("/home/x"), "/home/x");
-        assert_eq!(msys_path_to_windows("/"), "/");
+        let to_win = |p| msys_path_to_windows(p, None);
+        assert_eq!(to_win("/c/Users/x/repo"), "C:/Users/x/repo");
+        assert_eq!(to_win("/d"), "D:/");
+        assert_eq!(to_win("/c/"), "C:/");
+        assert_eq!(to_win("C:/Users/x"), "C:/Users/x");
+        assert_eq!(to_win("/cd/x"), "/cd/x");
+        assert_eq!(to_win("/home/x"), "/home/x");
+        assert_eq!(to_win("/"), "/");
+    }
+
+    #[test]
+    fn a_path_inside_the_msys2_install_gets_the_install_folder() {
+        let root = Some(r"C:\msys64\");
+        assert_eq!(msys_path_to_windows("/tmp/x", root), "C:/msys64/tmp/x");
+        assert_eq!(msys_path_to_windows("/home/x", root), "C:/msys64/home/x");
+        assert_eq!(msys_path_to_windows("/", root), "C:/msys64/");
+        assert_eq!(msys_path_to_windows("/c/Users/x", root), "C:/Users/x");
+        assert_eq!(msys_path_to_windows("C:/Users/x", root), "C:/Users/x");
+    }
+
+    #[test]
+    fn the_msys2_install_is_two_folders_above_its_git() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("msys64").join("usr").join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        assert_eq!(
+            msys_root(&bin.join("git.exe")),
+            Some(tmp.path().join("msys64"))
+        );
+        let native = tmp.path().join("Git").join("cmd").join("git.exe");
+        assert_eq!(msys_root(&native), None);
     }
 
     /// A link to a folder inside the repo: `j` points to `r/a`. Git gives a
     /// cdup that fits `r/a/b`, not `j/b`.
     fn linked_repo() -> (tempfile::TempDir, PathBuf, PathBuf) {
-        let tmp = tempfile::tempdir().unwrap();
+        linked_repo_in(tempfile::tempdir().unwrap())
+    }
+
+    fn linked_repo_in(tmp: tempfile::TempDir) -> (tempfile::TempDir, PathBuf, PathBuf) {
         let repo = tmp.path().join("r");
         std::fs::create_dir_all(repo.join("a").join("b")).unwrap();
         run_git(&repo, &["init", "-b", "main"]);
@@ -2508,18 +2578,23 @@ mod tests {
     }
 
     #[cfg(windows)]
-    #[test]
-    fn locate_finds_the_repo_through_a_junction() {
-        let (_tmp, repo, link) = linked_repo();
+    fn junction(link: &Path, target: &Path) {
         let made = Command::new("cmd")
             .arg("/C")
             .arg("mklink")
             .arg("/J")
-            .arg(&link)
-            .arg(repo.join("a"))
+            .arg(link)
+            .arg(target)
             .output()
             .unwrap();
         assert!(made.status.success(), "{made:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn locate_finds_the_repo_through_a_junction() {
+        let (_tmp, repo, link) = linked_repo();
+        junction(&link, &repo.join("a"));
         assert_located_through_link(&repo, &link);
 
         let msys_git = PathBuf::from(r"C:\msys64\usr\bin\git.exe");
@@ -2534,6 +2609,29 @@ mod tests {
                 std::fs::canonicalize(&repo).unwrap()
             );
         }
+    }
+
+    /// MSYS2 git prints a folder inside its own install as `/tmp/...`, with
+    /// no drive letter (#11). The test runs only where MSYS2 is installed at
+    /// `C:\msys64`.
+    #[cfg(windows)]
+    #[test]
+    fn locate_finds_a_repo_inside_the_msys2_install_with_msys2_git() {
+        let msys_git = PathBuf::from(r"C:\msys64\usr\bin\git.exe");
+        if !msys_git.exists() {
+            return;
+        }
+        let (_tmp, repo, link) = linked_repo_in(tempfile::tempdir_in(r"C:\msys64\tmp").unwrap());
+        junction(&link, &repo.join("a"));
+        TEST_GIT.with(|g| *g.borrow_mut() = Some(msys_git));
+        let loc = locate(&link.join("b").join("x.h"));
+        TEST_GIT.with(|g| *g.borrow_mut() = None);
+        let loc = loc.unwrap();
+        assert_eq!(loc.rel, "a/b/x.h");
+        assert_eq!(
+            std::fs::canonicalize(&loc.repo_root).unwrap(),
+            std::fs::canonicalize(&repo).unwrap()
+        );
     }
 
     #[test]
