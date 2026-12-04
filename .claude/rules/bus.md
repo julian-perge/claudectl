@@ -12,3 +12,4 @@ Moved from CLAUDE.md on 2026-12-03. Claude Code loads this file when a session r
 - `policy.rs` — Guardrails: subject grammar, type allowlist, body cap, leading-`/` neutralization (§9), hop cap (default 8), reserved-role guard (`supervisor`/`operator` cannot be bound)
 - `mcp.rs` — rmcp stdio server exposing `whoami`, `list_agents`, `publish` (with `parent_hop`), `read_inbox` (with `peek`), plus supervisor tools `submit_task` / `list_tasks` / `task_status`
 - `cli.rs` — `claudectl bus` subcommand (stdio, role bind/list, send, inbox + `--peek`, whoami, stop-hook driver, prune)
+- `forwards.rs`: storage for the bus between machines (#528), built only with the `relay` feature. `insert_forwarded` stores a message from another machine once per `origin_id`, so a resent forward reaches the inbox once. The `forwards` table holds what the bus hub could not pass on yet. `store::migrate` makes both tables. `src/relay/busfwd.rs` is the only caller
