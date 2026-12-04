@@ -189,6 +189,52 @@ fn status_tool_use_low_cpu_recent_processing() {
     assert_eq!(s.status, SessionStatus::Processing);
 }
 
+fn pending_bash_session(command_args: &str) -> ClaudeSession {
+    let mut s = make_session(0.4, 600);
+    s.command_args = command_args.into();
+    s.pending_tool_name = Some("Bash".into());
+    s.pending_tool_input = Some("for i in $(seq 1 56); do sleep 10; done".into());
+    s
+}
+
+#[test]
+fn status_print_session_waiting_on_bash_is_processing() {
+    let mut s = pending_bash_session(
+        "--print --output-format json --session-id 9a858108 --permission-mode auto --model x /goal check it",
+    );
+    monitor::infer_status(&mut s, "assistant", "tool_use", false);
+    assert_eq!(s.status, SessionStatus::Processing);
+}
+
+#[test]
+fn status_print_session_with_default_permissions_waiting_on_bash_is_processing() {
+    let mut s = pending_bash_session("-p --output-format json do the task");
+    monitor::infer_status(&mut s, "assistant", "tool_use", false);
+    assert_eq!(s.status, SessionStatus::Processing);
+}
+
+#[test]
+fn status_interactive_session_with_prompt_free_mode_waiting_on_bash_is_processing() {
+    for args in [
+        "--permission-mode auto",
+        "--permission-mode=bypassPermissions",
+        "--dangerously-skip-permissions",
+    ] {
+        let mut s = pending_bash_session(args);
+        monitor::infer_status(&mut s, "assistant", "tool_use", false);
+        assert_eq!(s.status, SessionStatus::Processing, "{args}");
+    }
+}
+
+#[test]
+fn status_interactive_session_waiting_on_bash_needs_input() {
+    for args in ["", "--resume 9a858108", "--permission-mode default"] {
+        let mut s = pending_bash_session(args);
+        monitor::infer_status(&mut s, "assistant", "tool_use", false);
+        assert_eq!(s.status, SessionStatus::NeedsInput, "{args:?}");
+    }
+}
+
 #[test]
 fn status_tool_use_high_cpu_processing() {
     // tool_use + high CPU = still crunching

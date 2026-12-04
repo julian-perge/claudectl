@@ -403,7 +403,9 @@ pub fn infer_status(
         // but JSONL hasn't caught up yet.
         let has_pending_tool = session.pending_tool_name.is_some();
 
-        if session.cpu_percent < 2.0 && has_pending_tool {
+        if session.cannot_stop_at_permission_prompt() {
+            session.status = SessionStatus::Processing;
+        } else if session.cpu_percent < 2.0 && has_pending_tool {
             session.status = SessionStatus::NeedsInput;
         } else if session.cpu_percent < 2.0 {
             let now_ms = std::time::SystemTime::now()
