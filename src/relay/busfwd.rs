@@ -18,7 +18,11 @@
 //! - The target stores the message in its own `bus.db` with the hop count
 //!   plus 1, and acknowledges it. The hub deletes a row only after that
 //!   acknowledgement. A repeat of the same forward is stored once.
-//! - The original sender gets no word of the final delivery.
+//! - When the target is connected, the hub holds its answer to the sender
+//!   for up to `HUB_ACK_WAIT_MS` and passes on the target's acknowledgement,
+//!   so the sender learns that the message is in the inbox and whether a role
+//!   is bound to its name there (#13). Without an acknowledgement in that
+//!   time, the hub answers `sent`. A queued message gets no later word.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -46,6 +50,12 @@ pub const RESEND_AFTER_MS: u64 = 60_000;
 
 /// How long a sender waits for the hub's answer before it tries again.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long the hub holds its answer to a sender for the target's
+/// acknowledgement. The relay loops poll once a second, so a round trip
+/// takes up to about 3 s, and the answer must still come within the
+/// sender's `REQUEST_TIMEOUT`.
+pub const HUB_ACK_WAIT_MS: u64 = 2_500;
 
 /// How many times a sender sends one forward before it gives up.
 pub const REQUEST_ATTEMPTS: u32 = 3;
@@ -130,6 +140,7 @@ pub fn plan(
 }
 
 fn check_role(role: &str) -> Result<(), String> {
+    policy::check_not_session_address(role).map_err(|e| e.to_string())?;
     policy::validate_role_name(role)
         .map_err(|_| format!("reserved role '{role}' cannot be a cross-machine address"))?;
     if role.is_empty() || role.len() > MAX_NAME_LEN || role.chars().any(char::is_control) {
@@ -281,6 +292,12 @@ pub enum Outcome {
     Queued,
     /// The message is in the target's inbox.
     Delivered,
+    /// The message is in the target's inbox, but no role is bound to its
+    /// name there, so no session gets it by itself. `bus inbox --role <name>`
+    /// on the target reads it (#13). On the wire this is `delivered` with
+    /// `role_bound: false`, so an older hub or sender reads it as
+    /// `delivered`.
+    DeliveredUnbound,
     /// The target already had this message.
     Duplicate,
     /// The target is connected, but its claudectl has no `bus-forward`. The
@@ -303,6 +320,7 @@ impl Outcome {
             Outcome::Sent => "sent",
             Outcome::Queued => "queued",
             Outcome::Delivered => "delivered",
+            Outcome::DeliveredUnbound => "delivered_unbound",
             Outcome::Duplicate => "duplicate",
             Outcome::Unsupported(_) => "unsupported",
             Outcome::UnknownPeer => "unknown_peer",
@@ -323,12 +341,20 @@ impl Outcome {
     fn is_final(&self) -> bool {
         matches!(
             self,
-            Outcome::Delivered | Outcome::Duplicate | Outcome::Refused(_)
+            Outcome::Delivered
+                | Outcome::DeliveredUnbound
+                | Outcome::Duplicate
+                | Outcome::Refused(_)
         )
     }
 
     fn to_payload(&self, forward_id: &str, origin_peer: Option<&str>) -> Value {
-        let mut p = json!({"forward_id": forward_id, "outcome": self.as_str()});
+        let mut p = match self {
+            Outcome::DeliveredUnbound => {
+                json!({"forward_id": forward_id, "outcome": "delivered", "role_bound": false})
+            }
+            _ => json!({"forward_id": forward_id, "outcome": self.as_str()}),
+        };
         if let Some(o) = origin_peer {
             p["origin_peer"] = json!(o);
         }
@@ -351,6 +377,9 @@ impl Outcome {
         Some(match p.get("outcome")?.as_str()? {
             "sent" => Outcome::Sent,
             "queued" => Outcome::Queued,
+            "delivered" if p.get("role_bound").and_then(Value::as_bool) == Some(false) => {
+                Outcome::DeliveredUnbound
+            }
             "delivered" => Outcome::Delivered,
             "duplicate" => Outcome::Duplicate,
             "unsupported" => Outcome::Unsupported(reason()),
@@ -735,10 +764,14 @@ fn deliver(conn: &Connection, origin: &str, f: &Forward) -> Result<Outcome, Stri
         &f.priority,
         hop,
     )?;
-    Ok(if stored.is_some() {
+    if stored.is_none() {
+        return Ok(Outcome::Duplicate);
+    }
+    let bound = crate::bus::store::get_role(conn, &f.to_role)?.is_some();
+    Ok(if bound {
         Outcome::Delivered
     } else {
-        Outcome::Duplicate
+        Outcome::DeliveredUnbound
     })
 }
 
@@ -762,6 +795,20 @@ pub struct Bridge {
     conn: Option<Connection>,
     last_flush: Option<Instant>,
     wrong_hub_warned: std::collections::HashSet<String>,
+    /// On the hub: senders whose answer waits for the target's
+    /// acknowledgement, by `origin_id`.
+    held: std::collections::HashMap<String, Held>,
+}
+
+/// A sender's answer that the hub holds until the target acknowledges the
+/// forward or `HUB_ACK_WAIT_MS` passes.
+#[derive(Debug)]
+struct Held {
+    sender: PeerId,
+    request: String,
+    forward_id: String,
+    target: String,
+    until_ms: u64,
 }
 
 impl Bridge {
@@ -773,6 +820,7 @@ impl Bridge {
             conn: None,
             last_flush: None,
             wrong_hub_warned: std::collections::HashSet::new(),
+            held: std::collections::HashMap::new(),
         }
     }
 
@@ -849,16 +897,29 @@ impl Bridge {
                 if is_hub {
                     let (outcome, onward) =
                         hub_intake(conn, &me, from.as_str(), &msg.payload, links, dir, now_ms);
-                    let reply = message(
-                        &me,
-                        MessageType::BusForwardResult,
-                        outcome.to_payload(&fid, None),
+                    let key = origin_id(from.as_str(), &fid);
+                    // A retry from the sender gets its answer at once. The
+                    // first connection is likely gone, so its hold is dropped.
+                    self.held.remove(&key);
+                    let Some((target, fwd)) = onward else {
+                        let reply = message(
+                            &me,
+                            MessageType::BusForwardResult,
+                            outcome.to_payload(&fid, None),
+                        );
+                        return Some(vec![Out::Reply(from.clone(), msg.id.clone(), reply)]);
+                    };
+                    self.held.insert(
+                        key,
+                        Held {
+                            sender: from.clone(),
+                            request: msg.id.clone(),
+                            forward_id: fid,
+                            target: target.as_str().to_string(),
+                            until_ms: now_ms.saturating_add(HUB_ACK_WAIT_MS),
+                        },
                     );
-                    let mut out = vec![Out::Reply(from.clone(), msg.id.clone(), reply)];
-                    if let Some((target, fwd)) = onward {
-                        out.push(Out::Link(target, fwd));
-                    }
-                    Some(out)
+                    Some(vec![Out::Link(target, fwd)])
                 } else {
                     let Some(outcome) =
                         accept_delivery(conn, &me, hub.as_deref(), from.as_str(), &msg.payload)
@@ -889,6 +950,11 @@ impl Bridge {
                         warned.clear();
                     }
                     self.wrong_hub_warned = warned;
+                    return Some(
+                        self.answer_held(from.as_str(), &msg.payload)
+                            .into_iter()
+                            .collect(),
+                    );
                 }
                 Some(Vec::new())
             }
@@ -896,12 +962,64 @@ impl Bridge {
         }
     }
 
-    /// On the hub, every `FLUSH_INTERVAL`: expire old rows and send the rows
-    /// whose target is connected. Anywhere else, nothing.
+    /// The held answer for the forward that `from` acknowledged, when `from`
+    /// is its target. A final outcome goes to the sender as the target gave
+    /// it. Any other outcome means the hub keeps the row and sends it again,
+    /// so the sender gets `sent`.
+    fn answer_held(&mut self, from: &str, payload: &Value) -> Option<Out> {
+        let outcome = Outcome::from_payload(payload)?;
+        let fid = payload.get("forward_id").and_then(Value::as_str)?;
+        let origin = payload.get("origin_peer").and_then(Value::as_str)?;
+        let key = origin_id(origin, fid);
+        if self.held.get(&key)?.target != from {
+            return None;
+        }
+        let held = self.held.remove(&key)?;
+        let outcome = if outcome.is_final() {
+            outcome
+        } else {
+            Outcome::Sent
+        };
+        Some(self.held_reply(held, &outcome))
+    }
+
+    fn held_reply(&self, held: Held, outcome: &Outcome) -> Out {
+        let reply = message(
+            &self.me,
+            MessageType::BusForwardResult,
+            outcome.to_payload(&held.forward_id, None),
+        );
+        Out::Reply(held.sender, held.request, reply)
+    }
+
+    /// Answer `sent` to every sender whose hold ran out at `now_ms`.
+    fn expire_held(&mut self, now_ms: u64) -> Vec<Out> {
+        let due: Vec<String> = self
+            .held
+            .iter()
+            .filter(|(_, h)| h.until_ms <= now_ms)
+            .map(|(k, _)| k.clone())
+            .collect();
+        let expired: Vec<Held> = due.iter().filter_map(|k| self.held.remove(k)).collect();
+        expired
+            .into_iter()
+            .map(|h| self.held_reply(h, &Outcome::Sent))
+            .collect()
+    }
+
+    /// On the hub: answer the senders whose hold ran out, and every
+    /// `FLUSH_INTERVAL` expire old rows and send the rows whose target is
+    /// connected. Anywhere else, nothing.
     pub fn flush_if_due(&mut self, now: Instant, links: &dyn Links) -> Vec<Out> {
         if !self.is_hub() {
             return Vec::new();
         }
+        let mut out = self.expire_held(epoch_ms());
+        out.extend(self.flush_queue(now, links));
+        out
+    }
+
+    fn flush_queue(&mut self, now: Instant, links: &dyn Links) -> Vec<Out> {
         if self
             .last_flush
             .is_some_and(|t| now.duration_since(t) < FLUSH_INTERVAL)
@@ -997,6 +1115,10 @@ impl Handed {
                 to.peer, self.hub
             )),
             Outcome::Unsupported(r) => Some(r.clone()),
+            Outcome::DeliveredUnbound => Some(format!(
+                "no role '{}' is bound on {}; the message waits in that mailbox. Read it there with `claudectl bus inbox --role {}`, or bind the role there",
+                to.role, to.peer, to.role
+            )),
             Outcome::UnknownPeer => Some(format!(
                 "the bus hub {} knows no peer '{}'; the message is queued here for the local role '{to}'",
                 self.hub, to.peer
@@ -1533,7 +1655,7 @@ mod tests {
             &FakeDir::standard(),
             1,
         );
-        assert_eq!(outcome, Outcome::Delivered);
+        assert_eq!(outcome, Outcome::DeliveredUnbound);
         assert!(out.is_none());
         let inbox = drain_inbox(&mut conn, "builder", None).unwrap();
         assert_eq!(inbox.len(), 1);
@@ -1587,7 +1709,7 @@ mod tests {
         let (_, msg) = &out[0];
         let first = accept_delivery(&mac_db, MAC, Some(HUB), HUB, &msg.payload).unwrap();
         let second = accept_delivery(&mac_db, MAC, Some(HUB), HUB, &again[0].1.payload).unwrap();
-        assert_eq!(first, Outcome::Delivered);
+        assert_eq!(first, Outcome::DeliveredUnbound);
         assert_eq!(second, Outcome::Duplicate);
         let inbox = drain_inbox(&mut mac_db, "builder", None).unwrap();
         assert_eq!(inbox.len(), 1);
@@ -1685,7 +1807,7 @@ mod tests {
         let mut conn = open_memory();
         // Hop 7 arrives as 8, which is allowed.
         let ok = accept_delivery(&conn, MAC, Some(HUB), HUB, &from_hub(&fwd("f7", MAC, 7)));
-        assert_eq!(ok, Some(Outcome::Delivered));
+        assert_eq!(ok, Some(Outcome::DeliveredUnbound));
         assert_eq!(
             drain_inbox(&mut conn, "builder", None).unwrap()[0].hop_count,
             8
@@ -1770,6 +1892,7 @@ mod tests {
             Outcome::Sent,
             Outcome::Queued,
             Outcome::Delivered,
+            Outcome::DeliveredUnbound,
             Outcome::Duplicate,
             Outcome::Unsupported("u".into()),
             Outcome::UnknownPeer,
@@ -1790,17 +1913,14 @@ mod tests {
         let mut mac = Bridge::with_conn(MAC, Some(HUB), open_memory());
 
         let from_pc = message(PC, MessageType::BusForward, fwd("f1", MAC, 1).to_payload());
+        crate::bus::store::upsert_role(mac.conn.as_ref().unwrap(), "builder", "/x", None, None)
+            .unwrap();
         let out = hub
             .handle_inbound(&PeerId(PC.into()), &from_pc, &up, &dir, 1)
             .unwrap();
-        assert_eq!(out.len(), 2);
-        let Out::Reply(to, _, reply) = &out[0] else {
-            panic!("the sender's answer goes back on its own link")
-        };
-        assert_eq!(to.as_str(), PC);
-        assert_eq!(reply.payload["outcome"], "sent");
-        let Out::Link(target, onward) = &out[1] else {
-            panic!("the onward message goes over the registry")
+        // The sender's answer waits for the target's acknowledgement.
+        let [Out::Link(target, onward)] = out.as_slice() else {
+            panic!("only the onward message, over the registry: {out:?}")
         };
         assert_eq!(target.as_str(), MAC);
 
@@ -1813,10 +1933,23 @@ mod tests {
         assert_eq!(request, &onward.id);
         assert_eq!(to.as_str(), HUB);
         assert_eq!(ack.payload["outcome"], "delivered");
+        assert!(ack.payload.get("role_bound").is_none());
 
-        hub.handle_inbound(&PeerId(MAC.into()), ack, &up, &dir, 3)
+        let answer = hub
+            .handle_inbound(&PeerId(MAC.into()), ack, &up, &dir, 3)
             .unwrap();
+        let [Out::Reply(to, request, reply)] = answer.as_slice() else {
+            panic!("the held answer goes to the sender: {answer:?}")
+        };
+        assert_eq!(to.as_str(), PC);
+        assert_eq!(request, &from_pc.id);
+        assert_eq!(
+            Outcome::from_payload(&reply.payload),
+            Some(Outcome::Delivered)
+        );
+        assert_eq!(reply.payload["forward_id"], "f1");
         assert_eq!(queued(hub.conn.as_ref().unwrap()), 0);
+        assert!(hub.held.is_empty());
 
         // Other message types are not the bridge's.
         let hb = message(PC, MessageType::Heartbeat, json!({}));
@@ -1824,6 +1957,143 @@ mod tests {
             hub.handle_inbound(&PeerId(PC.into()), &hb, &up, &dir, 4)
                 .is_none()
         );
+    }
+
+    /// #13: the target has no role bound to the name, so the sender is told
+    /// `delivered_unbound` and the message waits in that mailbox.
+    #[test]
+    fn the_sender_learns_that_no_role_is_bound_on_the_target() {
+        let dir = FakeDir::standard();
+        let up = FakeLinks::with(&[(MAC, Link::Up)]);
+        let mut hub = Bridge::with_conn(HUB, Some(HUB), open_memory());
+        let mut mac = Bridge::with_conn(MAC, Some(HUB), open_memory());
+
+        let from_pc = message(PC, MessageType::BusForward, fwd("f1", MAC, 1).to_payload());
+        let out = hub
+            .handle_inbound(&PeerId(PC.into()), &from_pc, &up, &dir, 1)
+            .unwrap();
+        let [Out::Link(_, onward)] = out.as_slice() else {
+            panic!("only the onward message: {out:?}")
+        };
+        let acks = mac
+            .handle_inbound(&PeerId(HUB.into()), onward, &up, &dir, 2)
+            .unwrap();
+        let [Out::Reply(_, _, ack)] = acks.as_slice() else {
+            panic!("one ack to the hub")
+        };
+        // An older hub reads this as a plain `delivered`.
+        assert_eq!(ack.payload["outcome"], "delivered");
+        assert_eq!(ack.payload["role_bound"], false);
+
+        let answer = hub
+            .handle_inbound(&PeerId(MAC.into()), ack, &up, &dir, 3)
+            .unwrap();
+        let [Out::Reply(to, _, reply)] = answer.as_slice() else {
+            panic!("the held answer goes to the sender: {answer:?}")
+        };
+        assert_eq!(to.as_str(), PC);
+        let outcome = Outcome::from_payload(&reply.payload).unwrap();
+        assert_eq!(outcome, Outcome::DeliveredUnbound);
+        assert_eq!(outcome.as_str(), "delivered_unbound");
+        assert_eq!(queued(hub.conn.as_ref().unwrap()), 0);
+
+        let mut conn = mac.conn.take().unwrap();
+        let inbox = drain_inbox(&mut conn, "builder", None).unwrap();
+        assert_eq!(inbox.len(), 1);
+
+        let handed = Handed {
+            hub: HUB.into(),
+            forward_id: "f1".into(),
+            outcome,
+            on_hub: false,
+        };
+        let to = Address {
+            role: "builder".into(),
+            peer: MAC.into(),
+        };
+        let warning = handed.warning(&to).unwrap();
+        assert!(
+            warning.contains("no role 'builder' is bound on mac-1"),
+            "{warning}"
+        );
+        assert!(
+            warning.contains("claudectl bus inbox --role builder"),
+            "{warning}"
+        );
+    }
+
+    /// A message for a role on the hub itself is stored there at once, and
+    /// the answer says whether the role is bound.
+    #[test]
+    fn a_message_for_the_hub_itself_says_whether_the_role_is_bound() {
+        let conn = open_memory();
+        let dir = FakeDir::standard();
+        let to_hub = fwd("f1", HUB, 1);
+        let (outcome, onward) = intake(&conn, &to_hub, &NoLinks, &dir, 1);
+        assert_eq!(outcome, Outcome::DeliveredUnbound);
+        assert!(onward.is_none());
+        crate::bus::store::upsert_role(&conn, "builder", "/x", None, None).unwrap();
+        let (outcome, _) = intake(&conn, &fwd("f2", HUB, 1), &NoLinks, &dir, 2);
+        assert_eq!(outcome, Outcome::Delivered);
+    }
+
+    /// Without an acknowledgement in `HUB_ACK_WAIT_MS`, the sender gets
+    /// `sent`, as before #13. A retry is answered at once.
+    #[test]
+    fn a_held_answer_runs_out_as_sent() {
+        let dir = FakeDir::standard();
+        let up = FakeLinks::with(&[(MAC, Link::Up)]);
+        let mut hub = Bridge::with_conn(HUB, Some(HUB), open_memory());
+        let from_pc = message(PC, MessageType::BusForward, fwd("f1", MAC, 1).to_payload());
+        hub.handle_inbound(&PeerId(PC.into()), &from_pc, &up, &dir, 1_000)
+            .unwrap();
+        assert!(hub.expire_held(1_000 + HUB_ACK_WAIT_MS - 1).is_empty());
+        let out = hub.expire_held(1_000 + HUB_ACK_WAIT_MS);
+        let [Out::Reply(to, request, reply)] = out.as_slice() else {
+            panic!("one answer to the sender: {out:?}")
+        };
+        assert_eq!(to.as_str(), PC);
+        assert_eq!(request, &from_pc.id);
+        assert_eq!(reply.payload["outcome"], "sent");
+        assert!(hub.held.is_empty());
+
+        let retry = message(PC, MessageType::BusForward, fwd("f1", MAC, 1).to_payload());
+        let out = hub
+            .handle_inbound(&PeerId(PC.into()), &retry, &up, &dir, 5_000)
+            .unwrap();
+        let [Out::Reply(_, _, reply)] = out.as_slice() else {
+            panic!("the retry is answered at once: {out:?}")
+        };
+        assert_eq!(reply.payload["outcome"], "sent");
+        assert!(hub.held.is_empty());
+    }
+
+    /// An acknowledgement from a peer that is not the target does not
+    /// answer the sender.
+    #[test]
+    fn only_the_target_releases_a_held_answer() {
+        let dir = FakeDir::standard();
+        let up = FakeLinks::with(&[(MAC, Link::Up)]);
+        let mut hub = Bridge::with_conn(HUB, Some(HUB), open_memory());
+        let from_pc = message(PC, MessageType::BusForward, fwd("f1", MAC, 1).to_payload());
+        hub.handle_inbound(&PeerId(PC.into()), &from_pc, &up, &dir, 1)
+            .unwrap();
+        let fake = message(
+            "other-9",
+            MessageType::BusForwardResult,
+            Outcome::Delivered.to_payload("f1", Some(PC)),
+        );
+        let out = hub
+            .handle_inbound(&PeerId("other-9".into()), &fake, &up, &dir, 2)
+            .unwrap();
+        assert!(out.is_empty());
+        assert_eq!(hub.held.len(), 1);
+    }
+
+    #[test]
+    fn a_claude_code_session_address_is_refused_before_the_hub() {
+        let err = plan("cc-msg-ba8da2effa2d7f98@mac-1", PC, Some(HUB), false).unwrap_err();
+        assert!(err.contains("bus role bind"), "{err}");
     }
 
     /// Two machines that each think they are the hub: a delivery from one
@@ -1840,7 +2110,7 @@ mod tests {
         let out = hub
             .handle_inbound(&PeerId(PC.into()), &from_pc, &up, &dir, 1)
             .unwrap();
-        let Out::Link(_, onward) = &out[1] else {
+        let Out::Link(_, onward) = &out[0] else {
             panic!("the onward message goes over the registry")
         };
         let answer = other

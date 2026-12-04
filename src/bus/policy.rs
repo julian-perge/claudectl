@@ -47,6 +47,7 @@ pub enum PolicyError {
     BadSubject,
     HopLimitExceeded { max: u32, observed: u32 },
     ReservedRole(String),
+    SessionAddress(String),
 }
 
 impl std::fmt::Display for PolicyError {
@@ -62,6 +63,10 @@ impl std::fmt::Display for PolicyError {
             Self::ReservedRole(name) => write!(
                 f,
                 "role name '{name}' is reserved for the supervisor subsystem and cannot be bound"
+            ),
+            Self::SessionAddress(name) => write!(
+                f,
+                "'{name}' is Claude Code's own address for a session, not a bus role, and Claude Code's own messaging already delivers to it. To use the bus, bind a role in that session with `claudectl bus role bind <name> --self` or /role, and send to that role"
             ),
         }
     }
@@ -111,6 +116,17 @@ pub fn validate_hop_count(hop: u32, max: u32) -> Result<(), PolicyError> {
 /// Reject reserved names at the binding boundary. Case-insensitive so
 /// `Supervisor` and `SUPERVISOR` are also blocked — SQLite role lookups
 /// are case-sensitive, but human typos shouldn't yield a hostile bind.
+/// Refuse a recipient that is Claude Code's own address for a session
+/// (`cc-msg-…`, also as `cc-msg-…@peer`). No role is ever bound to such a
+/// name, so a bus message to it would only wait in a mailbox (#13).
+pub fn check_not_session_address(name: &str) -> Result<(), PolicyError> {
+    let role = name.rsplit_once('@').map_or(name, |(role, _)| role);
+    if role.starts_with("cc-msg-") {
+        return Err(PolicyError::SessionAddress(role.to_string()));
+    }
+    Ok(())
+}
+
 pub fn validate_role_name(name: &str) -> Result<(), PolicyError> {
     let lower = name.to_ascii_lowercase();
     if RESERVED_ROLES.iter().any(|r| *r == lower) {
@@ -154,6 +170,20 @@ pub fn sanitize_body(body: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_claude_code_session_address_is_not_a_recipient() {
+        for name in [
+            "cc-msg-ba8da2effa2d7f98dbfc082d78fbb0ba",
+            "cc-msg-ba8da2effa2d7f98dbfc082d78fbb0ba@desktop-r474u5t-6aaefb49",
+        ] {
+            let err = check_not_session_address(name).unwrap_err();
+            assert!(err.to_string().contains("bus role bind"), "{err}");
+        }
+        for name in ["builder", "builder@mac-1", "cc-msgs", "a@cc-msg-x"] {
+            assert!(check_not_session_address(name).is_ok(), "{name}");
+        }
+    }
 
     #[test]
     fn strips_leading_slash() {

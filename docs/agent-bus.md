@@ -157,6 +157,8 @@ claudectl bus inbox --role <name>          # drain a specific role
 claudectl bus inbox --json                 # machine-readable form
 ```
 
+`--role <name>` reads the mailbox of that name even when no role is bound to it. `bus send` and `publish` queue a message for a name nobody bound, with a warning, so this is how it is read. `--peek` on an empty mailbox prints that it is empty.
+
 Messages are drained on read — once delivered, they're marked acked and won't appear again.
 
 ## Retention

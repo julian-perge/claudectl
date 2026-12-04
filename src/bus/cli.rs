@@ -537,22 +537,30 @@ impl From<MessageRow> for InboxMessageJson {
 /// `peek=true` switches to the non-destructive read path (#344): same rows,
 /// `status='pending'` left untouched, so a subsequent drain still hands the
 /// messages out. The supervisor uses this for exactly-once assignment.
+///
+/// A name given with `role` or `CLAUDECTL_BUS_ROLE` is read even when no role
+/// is bound to it, because `bus send` and `publish` queue messages for such a
+/// name (#13). The `note` then says that no role is bound.
 fn fetch_inbox(role: Option<&str>, peek: bool) -> Result<InboxOutcome, String> {
     let mut conn = store::open()?;
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
-    let resolution = roles::resolve(&conn, role, &cwd)?;
-    let (role, note) = match resolution {
-        RoleResolution::Resolved(r) => (Some(r.name), None),
-        RoleResolution::Ambiguous { candidates } => {
-            (None, Some(format!("ambiguous: {}", candidates.join(", "))))
-        }
-        RoleResolution::Unbound { cwd } => (None, Some(format!("unbound (cwd={cwd})"))),
-    };
+    fetch_inbox_in(&mut conn, role, &cwd, peek)
+}
+
+fn fetch_inbox_in(
+    conn: &mut rusqlite::Connection,
+    role: Option<&str>,
+    cwd: &std::path::Path,
+    peek: bool,
+) -> Result<InboxOutcome, String> {
+    let resolution = roles::resolve(conn, role, cwd)?;
+    let note = resolution.note();
+    let role = resolution.mailbox().map(str::to_string);
     let messages = if let Some(name) = role.as_deref() {
         if peek {
-            store::peek_inbox(&conn, name, None)?
+            store::peek_inbox(conn, name, None)?
         } else {
-            store::drain_inbox(&mut conn, name, None)?
+            store::drain_inbox(conn, name, None)?
         }
     } else {
         Vec::new()
@@ -590,7 +598,10 @@ fn dispatch_inbox(role: Option<&str>, json: bool, peek: bool) -> Result<(), Stri
     };
 
     if outcome.messages.is_empty() {
-        println!("(inbox empty for role {name})");
+        match outcome.note {
+            Some(_) => println!("(inbox empty for role {name}; no role is bound to that name)"),
+            None => println!("(inbox empty for role {name})"),
+        }
         return Ok(());
     }
     for m in outcome.messages {
@@ -678,19 +689,12 @@ fn dispatch_whoami(role: Option<&str>, json: bool) -> Result<(), String> {
                 pid: r.pid,
                 note: None,
             },
-            RoleResolution::Ambiguous { candidates } => WhoamiJson {
+            other => WhoamiJson {
                 role: None,
                 cwd_selector: None,
                 last_session_id: None,
                 pid: None,
-                note: Some(format!("ambiguous: {}", candidates.join(", "))),
-            },
-            RoleResolution::Unbound { cwd } => WhoamiJson {
-                role: None,
-                cwd_selector: None,
-                last_session_id: None,
-                pid: None,
-                note: Some(format!("unbound (cwd={cwd})")),
+                note: other.note(),
             },
         };
         println!(
@@ -709,12 +713,60 @@ fn dispatch_whoami(role: Option<&str>, json: bool) -> Result<(), String> {
                 sess = r.last_session_id.unwrap_or_else(|| "-".into())
             );
         }
-        RoleResolution::Ambiguous { candidates } => {
-            println!("ambiguous: {}", candidates.join(", "));
-        }
-        RoleResolution::Unbound { cwd } => {
-            println!("unbound (cwd={cwd})");
-        }
+        other => println!("{}", other.note().unwrap_or_default()),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #13: a message for a name nobody bound is queued, and the same name
+    /// reads it back.
+    #[test]
+    fn a_message_to_an_unbound_name_is_drained_by_that_name() {
+        let mut conn = store::open_memory();
+        let cwd = PathBuf::from("/nowhere");
+        let r = mcp::recipient_for(&conn, Some("ghost"), None, &cwd).unwrap();
+        assert!(r.warning.unwrap().contains("bus inbox --role ghost"));
+        store::insert_message(
+            &conn,
+            "task.created",
+            "task",
+            Some("planner@mac-1"),
+            Some("ghost"),
+            None,
+            "build it",
+            "normal",
+            2,
+        )
+        .unwrap();
+
+        let peeked = fetch_inbox_in(&mut conn, Some("ghost"), &cwd, true).unwrap();
+        assert_eq!(peeked.role.as_deref(), Some("ghost"));
+        assert_eq!(peeked.messages.len(), 1);
+        assert_eq!(
+            peeked.note.as_deref(),
+            Some("unbound (no role is bound to 'ghost')")
+        );
+
+        let drained = fetch_inbox_in(&mut conn, Some("ghost"), &cwd, false).unwrap();
+        assert_eq!(drained.messages[0].body, "build it");
+        let empty = fetch_inbox_in(&mut conn, Some("ghost"), &cwd, true).unwrap();
+        assert_eq!(empty.role.as_deref(), Some("ghost"));
+        assert!(empty.messages.is_empty());
+    }
+
+    #[test]
+    fn an_unbound_cwd_still_reads_no_mailbox() {
+        // A role in the environment would be read instead of the cwd.
+        if std::env::var(roles::ROLE_ENV).is_ok() {
+            return;
+        }
+        let mut conn = store::open_memory();
+        let out = fetch_inbox_in(&mut conn, None, &PathBuf::from("/nowhere"), true).unwrap();
+        assert_eq!(out.role, None);
+        assert!(out.note.unwrap().starts_with("unbound (cwd="));
+    }
 }
