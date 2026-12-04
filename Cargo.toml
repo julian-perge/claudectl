@@ -17,7 +17,7 @@ repository = "https://github.com/mercurialsolo/claudectl"
 homepage = "https://mercurialsolo.github.io/claudectl/"
 keywords = ["claude-code", "agent-orchestration", "local-llm", "tui", "hive-mind"]
 categories = ["command-line-utilities", "development-tools"]
-exclude = ["*.gif", "*.cast", "claude-demo.*", "CLAUDE.md", ".github/"]
+exclude = ["*.gif", "*.cast", "claude-demo.*", "CLAUDE.md", ".claude/", ".github/"]
 
 [features]
 # Default features mirror the Homebrew bottle (see .github/workflows/release.yml)
